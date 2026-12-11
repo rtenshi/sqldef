@@ -138,6 +138,21 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 			continue
 		}
 
+		// In Auto mode, an Ignore means pgquery has no AST conversion for this node
+		// type (e.g. CREATE FUNCTION). The generic parser does support these, so retry
+		// the single statement before keeping the Ignore. Without this the desired
+		// schema silently loses the statement while the current schema (introspected
+		// from the DB) keeps it, producing a destructive diff such as a spurious
+		// DROP FUNCTION. Pgquery-only mode keeps the Ignore unchanged (PR #1116 intent).
+		if _, isIgnore := stmt.(*parser.Ignore); isIgnore && p.mode == PsqldefParserModeAuto {
+			stmts, retryErr := p.parser.Parse(ddl)
+			if retryErr == nil {
+				statements = append(statements, stmts...)
+				continue
+			}
+			slog.Debug("generic parser also failed for Ignore-d statement, keeping Ignore", "error", retryErr.Error())
+		}
+
 		statements = append(statements, database.DDLStatement{
 			DDL:       ddl,
 			Statement: stmt,
@@ -205,7 +220,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 			var indexCols []parser.IndexColumn
 			for _, key := range node.Constraint.Keys {
 				indexCol := parser.IndexColumn{
-					Column:    parser.NewIdent(key.Node.(*pgquery.Node_String_).String_.Sval, false),
+					Column:    database.NewIdentWithQuoteDetected(key.Node.(*pgquery.Node_String_).String_.Sval),
 					Direction: "asc",
 				}
 				indexCols = append(indexCols, indexCol)
@@ -215,7 +230,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 				index := &parser.IndexDefinition{
 					Info: &parser.IndexInfo{
 						Type:      "primary key",
-						Name:      parser.NewIdent(node.Constraint.Conname, false),
+						Name:      database.NewIdentWithQuoteDetected(node.Constraint.Conname),
 						Unique:    true,
 						Primary:   true,
 						Clustered: true,
@@ -228,7 +243,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 				index := &parser.IndexDefinition{
 					Info: &parser.IndexInfo{
 						Type:   "UNIQUE",
-						Name:   parser.NewIdent(node.Constraint.Conname, false),
+						Name:   database.NewIdentWithQuoteDetected(node.Constraint.Conname),
 						Unique: true,
 					},
 					Columns: indexCols,
@@ -252,7 +267,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 				}
 				check := &parser.CheckDefinition{
 					Where:          *parser.NewWhere(parser.WhereStr, expr),
-					ConstraintName: parser.NewIdent(node.Constraint.Conname, false),
+					ConstraintName: database.NewIdentWithQuoteDetected(node.Constraint.Conname),
 				}
 				checks = append(checks, check)
 			case pgquery.ConstrType_CONSTR_EXCLUSION:
@@ -310,16 +325,28 @@ func (p PostgresParser) parseIndexStmt(stmt *pgquery.IndexStmt) (parser.Statemen
 		indexCols = append(indexCols, indexCol)
 	}
 
+	// INCLUDE takes plain column names, never expressions.
+	var included []parser.Ident
+	for _, includingParam := range stmt.IndexIncludingParams {
+		node, ok := includingParam.Node.(*pgquery.Node_IndexElem)
+		if !ok {
+			return nil, fmt.Errorf("unexpected node type in INCLUDE: %#v", includingParam)
+		}
+		included = append(included, NewIdentWithQuoteDetected(node.IndexElem.Name))
+	}
+
 	return &parser.DDL{
 		Action:  parser.CreateIndex,
 		Table:   table,
 		NewName: table,
 		IndexSpec: &parser.IndexSpec{
-			Name:   parser.NewIdent(stmt.Idxname, false),
-			Type:   parser.NewIdent(stmt.AccessMethod, false),
-			Unique: stmt.Unique,
-			Async:  false, // go_pgquery doesn't support ASYNC, will be set by generic parser
-			Where:  where,
+			Name:         database.NewIdentWithQuoteDetected(stmt.Idxname),
+			Type:         database.NewIdentWithQuoteDetected(stmt.AccessMethod),
+			Unique:       stmt.Unique,
+			Concurrently: stmt.Concurrent,
+			Async:        false, // pg_query doesn't parse ASYNC
+			Where:        where,
+			Included:     included,
 		},
 		IndexCols: indexCols,
 	}, nil
@@ -353,20 +380,54 @@ func (p PostgresParser) parseViewStmt(stmt *pgquery.ViewStmt) (parser.Statement,
 }
 
 func (p PostgresParser) parseSelectStmt(stmt *pgquery.SelectStmt) (parser.SelectStatement, error) {
-	unhandled := stmt.IntoClause != nil ||
-		stmt.WindowClause != nil ||
-		stmt.SortClause != nil ||
-		stmt.ValuesLists != nil ||
+	if stmt.SortClause != nil ||
 		stmt.LimitOffset != nil ||
 		stmt.LimitCount != nil ||
-		stmt.LimitOption != 1 ||
-		stmt.LockingClause != nil ||
+		stmt.LimitOption != pgquery.LimitOption_LIMIT_OPTION_DEFAULT ||
 		stmt.WithClause != nil ||
-		stmt.Op != 1 ||
-		stmt.All ||
-		stmt.Larg != nil ||
-		stmt.Rarg != nil
-	if unhandled {
+		stmt.LockingClause != nil {
+		return nil, fmt.Errorf("unhandled node in parseSelectStmt: %#v", stmt)
+	}
+
+	if stmt.Op != pgquery.SetOperation_SETOP_NONE {
+		left, err := p.parseSelectStmt(stmt.Larg)
+		if err != nil {
+			return nil, err
+		}
+		right, err := p.parseSelectStmt(stmt.Rarg)
+		if err != nil {
+			return nil, err
+		}
+
+		var opType string
+		switch stmt.Op {
+		case pgquery.SetOperation_SETOP_UNION:
+			if stmt.All {
+				opType = parser.UnionAllStr
+			} else {
+				opType = parser.UnionStr
+			}
+		case pgquery.SetOperation_SETOP_INTERSECT:
+			if stmt.All {
+				opType = parser.IntersectAllStr
+			} else {
+				opType = parser.IntersectStr
+			}
+		case pgquery.SetOperation_SETOP_EXCEPT:
+			if stmt.All {
+				opType = parser.ExceptAllStr
+			} else {
+				opType = parser.ExceptStr
+			}
+		default:
+			return nil, fmt.Errorf("unsupported set operation in parseSelectStmt: %d", stmt.Op)
+		}
+		return &parser.Union{Type: opType, Left: left, Right: right}, nil
+	}
+
+	if stmt.IntoClause != nil ||
+		stmt.WindowClause != nil ||
+		stmt.ValuesLists != nil {
 		return nil, fmt.Errorf("unhandled node in parseSelectStmt: %#v", stmt)
 	}
 
@@ -384,26 +445,55 @@ func (p PostgresParser) parseSelectStmt(stmt *pgquery.SelectStmt) (parser.Select
 		}
 	}
 
-	var fromTable parser.TableName
-	var aliasName string
-	if len(stmt.FromClause) == 0 {
-		fromTable = parser.TableName{
-			Name:   parser.NewIdent("", false),
-			Schema: parser.NewIdent("", false),
-		}
-	} else {
-		var err error
+	from := parser.TableExprs{}
+	if len(stmt.FromClause) > 1 {
+		return nil, fmt.Errorf("unhandled multiple FROM entries in parseSelectStmt: %#v", stmt.FromClause)
+	}
+	if len(stmt.FromClause) == 1 {
+		var fromExpr parser.SimpleTableExpr
+		var aliasName string
+		var aliasCols parser.Columns
 		switch node := stmt.FromClause[0].Node.(type) {
 		case *pgquery.Node_RangeVar:
-			fromTable, err = p.parseTableName(node.RangeVar)
+			tableName, err := p.parseTableName(node.RangeVar)
 			if err != nil {
 				return nil, err
 			}
+			fromExpr = tableName
 			if node.RangeVar.Alias != nil {
 				aliasName = node.RangeVar.Alias.Aliasname
 			}
+		case *pgquery.Node_RangeSubselect:
+			if node.RangeSubselect.Lateral {
+				return nil, fmt.Errorf("unhandled lateral subquery in parseSelectStmt")
+			}
+			subNode, ok := node.RangeSubselect.Subquery.Node.(*pgquery.Node_SelectStmt)
+			if !ok {
+				return nil, fmt.Errorf("unknown subquery node in parseSelectStmt: %#v", node.RangeSubselect.Subquery.Node)
+			}
+			sub, err := p.parseSelectStmt(subNode.SelectStmt)
+			if err != nil {
+				return nil, err
+			}
+			fromExpr = &parser.Subquery{Select: sub}
+			if node.RangeSubselect.Alias != nil {
+				aliasName = node.RangeSubselect.Alias.Aliasname
+				for _, col := range node.RangeSubselect.Alias.Colnames {
+					if s, ok := col.Node.(*pgquery.Node_String_); ok {
+						aliasCols = append(aliasCols, database.NewIdentWithQuoteDetected(s.String_.Sval))
+					}
+				}
+			}
 		default:
 			return nil, fmt.Errorf("unknown node in parseSelectStmt: %#v", node)
+		}
+		from = parser.TableExprs{
+			&parser.AliasedTableExpr{
+				Expr:       fromExpr,
+				Columns:    aliasCols,
+				TableHints: []string{},
+				As:         database.NewIdentWithQuoteDetected(aliasName),
+			},
 		}
 	}
 
@@ -458,16 +548,10 @@ func (p PostgresParser) parseSelectStmt(stmt *pgquery.SelectStmt) (parser.Select
 	return &parser.Select{
 		SelectExprs: selectExprs,
 		Distinct:    distinct,
-		From: parser.TableExprs{
-			&parser.AliasedTableExpr{
-				Expr:       fromTable,
-				TableHints: []string{},
-				As:         parser.NewIdent(aliasName, false),
-			},
-		},
-		Where:   where,
-		GroupBy: groupBy,
-		Having:  having,
+		From:        from,
+		Where:       where,
+		GroupBy:     groupBy,
+		Having:      having,
 	}, nil
 }
 
@@ -499,8 +583,8 @@ func (p PostgresParser) parseResTarget(stmt *pgquery.ResTarget) (parser.SelectEx
 
 			return &parser.StarExpr{
 				TableName: parser.TableName{
-					Name:   parser.NewIdent(tableName, false),
-					Schema: parser.NewIdent(schemaName, false),
+					Name:   database.NewIdentWithQuoteDetected(tableName),
+					Schema: database.NewIdentWithQuoteDetected(schemaName),
 				},
 			}, nil
 		}
@@ -513,7 +597,7 @@ func (p PostgresParser) parseResTarget(stmt *pgquery.ResTarget) (parser.SelectEx
 
 	return &parser.AliasedExpr{
 		Expr: expr,
-		As:   parser.NewIdent(stmt.Name, false),
+		As:   database.NewIdentWithQuoteDetected(stmt.Name),
 	}, nil
 }
 
@@ -554,36 +638,40 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			return nil, fmt.Errorf("unknown AConst val type in parseExpr: %#v", cNode)
 		}
 	case *pgquery.Node_BoolExpr:
-		arg1, err := p.parseExpr(node.BoolExpr.Args[0])
+		expr, err := p.parseExpr(node.BoolExpr.Args[0])
 		if err != nil {
 			return nil, err
 		}
 
 		if node.BoolExpr.Boolop == pgquery.BoolExprType_NOT_EXPR {
 			return &parser.NotExpr{
-				Expr: arg1,
+				Expr: expr,
 			}, nil
 		}
 
-		arg2, err := p.parseExpr(node.BoolExpr.Args[1])
-		if err != nil {
-			return nil, err
+		for _, arg := range node.BoolExpr.Args[1:] {
+			right, err := p.parseExpr(arg)
+			if err != nil {
+				return nil, err
+			}
+
+			switch node.BoolExpr.Boolop {
+			case pgquery.BoolExprType_AND_EXPR:
+				expr = &parser.AndExpr{
+					Left:  expr,
+					Right: right,
+				}
+			case pgquery.BoolExprType_OR_EXPR:
+				expr = &parser.OrExpr{
+					Left:  expr,
+					Right: right,
+				}
+			default:
+				return nil, fmt.Errorf("unexpected boolop: %d", node.BoolExpr.Boolop)
+			}
 		}
 
-		switch node.BoolExpr.Boolop {
-		case pgquery.BoolExprType_AND_EXPR:
-			return &parser.AndExpr{
-				Left:  arg1,
-				Right: arg2,
-			}, nil
-		case pgquery.BoolExprType_OR_EXPR:
-			return &parser.OrExpr{
-				Left:  arg1,
-				Right: arg2,
-			}, nil
-		default:
-			return nil, fmt.Errorf("unexpected boolop: %d", node.BoolExpr.Boolop)
-		}
+		return expr, nil
 	case *pgquery.Node_CaseExpr:
 		caseStmt := stmt.GetCaseExpr()
 
@@ -635,7 +723,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 	case *pgquery.Node_ColumnRef:
 		field := node.ColumnRef.Fields[len(node.ColumnRef.Fields)-1] // Ignore table name for easy comparison
 		return &parser.ColName{
-			Name: parser.NewIdent(field.Node.(*pgquery.Node_String_).String_.Sval, false),
+			Name: database.NewIdentWithQuoteDetected(field.Node.(*pgquery.Node_String_).String_.Sval),
 		}, nil
 	case *pgquery.Node_FuncCall:
 		var exprs parser.SelectExprs
@@ -664,8 +752,8 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		}
 
 		return &parser.FuncExpr{
-			Qualifier: parser.NewIdent(tableName, false),
-			Name:      parser.NewIdent(funcName, false),
+			Qualifier: database.NewIdentWithQuoteDetected(tableName),
+			Name:      database.NewIdentWithQuoteDetected(funcName),
 			Exprs:     exprs,
 		}, nil
 	case *pgquery.Node_Integer:
@@ -702,32 +790,13 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			return nil, err
 		}
 		if shouldDeleteTypeCast(node.TypeCast.Arg, columnType) {
+			// Like the generic parser, keep the cast dropped from a string literal
+			if val, ok := expr.(*parser.SQLVal); ok && val.Type == parser.StrVal {
+				val.DroppedCast = p.castType(node.TypeCast.TypeName, columnType)
+			}
 			return expr, nil
-		} else {
-			// For casts, use the raw type name from pgquery to preserve "bpchar" instead of "character"
-			// This matches what the generic parser produces from ::bpchar syntax
-			rawTypeName := p.getRawTypeName(node.TypeCast.TypeName)
-			typeName := rawTypeName
-			if typeName == "" {
-				// Fallback to normalized type if raw extraction fails
-				slog.Debug("Failed to extract raw type name from TypeCast, falling back to normalized type",
-					"normalized_type", columnType.Type,
-					"type_node", fmt.Sprintf("%#v", node.TypeCast.TypeName))
-				typeName = columnType.Type
-			}
-			if columnType.Array {
-				typeName += "[]"
-			}
-			return &parser.CastExpr{
-				Type: &parser.ConvertType{
-					Type:    typeName,
-					Length:  columnType.Length,
-					Scale:   columnType.Scale,
-					Charset: columnType.Charset,
-				},
-				Expr: expr,
-			}, nil
 		}
+		return &parser.CastExpr{Type: p.castType(node.TypeCast.TypeName, columnType), Expr: expr}, nil
 	case *pgquery.Node_SqlvalueFunction:
 		switch node.SqlvalueFunction.Op {
 		case pgquery.SQLValueFunctionOp_SVFOP_CURRENT_TIMESTAMP:
@@ -875,37 +944,66 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 }
 
 func (p PostgresParser) parseIndexColumn(stmt *pgquery.Node) (parser.IndexColumn, error) {
-	switch node := stmt.Node.(type) {
-	case *pgquery.Node_IndexElem:
-		if node.IndexElem.Expr != nil {
-			expr, err := p.parseExpr(node.IndexElem.Expr)
-			if err != nil {
-				return parser.IndexColumn{}, err
-			}
-
-			return parser.IndexColumn{
-				Expression: expr,
-			}, nil
-		} else {
-			var direction string
-			switch node.IndexElem.Ordering {
-			case pgquery.SortByDir_SORTBY_ASC:
-				direction = parser.AscScr
-			case pgquery.SortByDir_SORTBY_DESC:
-				direction = parser.DescScr
-			case pgquery.SortByDir_SORTBY_DEFAULT:
-				direction = ""
-			default:
-				return parser.IndexColumn{}, fmt.Errorf("unexpected direction in parseIndexColumn: %d", node.IndexElem.Ordering)
-			}
-			return parser.IndexColumn{
-				Column:    parser.NewIdent(node.IndexElem.Name, false),
-				Direction: direction,
-			}, nil
-		}
-	default:
+	node, ok := stmt.Node.(*pgquery.Node_IndexElem)
+	if !ok {
 		return parser.IndexColumn{}, fmt.Errorf("unexpected node type in parseIndexColumn: %#v", stmt)
 	}
+	elem := node.IndexElem
+
+	var direction string
+	switch elem.Ordering {
+	case pgquery.SortByDir_SORTBY_ASC:
+		direction = parser.AscScr
+	case pgquery.SortByDir_SORTBY_DESC:
+		direction = parser.DescScr
+	case pgquery.SortByDir_SORTBY_DEFAULT:
+		direction = ""
+	default:
+		return parser.IndexColumn{}, fmt.Errorf("unexpected direction in parseIndexColumn: %d", elem.Ordering)
+	}
+
+	var nullsOrdering string
+	switch elem.NullsOrdering {
+	case pgquery.SortByNulls_SORTBY_NULLS_FIRST:
+		nullsOrdering = "first"
+	case pgquery.SortByNulls_SORTBY_NULLS_LAST:
+		nullsOrdering = "last"
+	case pgquery.SortByNulls_SORTBY_NULLS_DEFAULT:
+		nullsOrdering = ""
+	default:
+		return parser.IndexColumn{}, fmt.Errorf("unexpected nulls ordering in parseIndexColumn: %d", elem.NullsOrdering)
+	}
+
+	indexColumn := parser.IndexColumn{
+		Direction:     direction,
+		NullsOrdering: nullsOrdering,
+		Collation:     collationName(elem.Collation),
+		OperatorClass: lastNameOf(elem.Opclass),
+	}
+
+	if elem.Expr != nil {
+		expr, err := p.parseExpr(elem.Expr)
+		if err != nil {
+			return parser.IndexColumn{}, err
+		}
+		indexColumn.Expression = expr
+	} else {
+		indexColumn.Column = NewIdentWithQuoteDetected(elem.Name)
+	}
+	return indexColumn, nil
+}
+
+// lastNameOf returns the name of a possibly schema-qualified pgquery name list, which is how a
+// collation and an operator class reach the index column.
+func lastNameOf(names []*pgquery.Node) string {
+	if len(names) == 0 {
+		return ""
+	}
+	name, ok := names[len(names)-1].Node.(*pgquery.Node_String_)
+	if !ok {
+		return ""
+	}
+	return name.String_.Sval
 }
 
 func (p PostgresParser) parseArrayElement(node parser.Expr) (parser.Expr, error) {
@@ -945,14 +1043,13 @@ func (p PostgresParser) parseCommentStmt(stmt *pgquery.CommentStmt) (parser.Stat
 }
 
 // parseIdentList converts a pgquery list of strings to []parser.Ident.
-// pgquery doesn't preserve quoting information, so we assume unquoted (false).
+// pgquery doesn't preserve quoting information, so a name is taken as quoted when it has to be.
 func (p PostgresParser) parseIdentList(list *pgquery.List) ([]parser.Ident, error) {
 	var idents []parser.Ident
 	for _, node := range list.Items {
 		switch n := node.Node.(type) {
 		case *pgquery.Node_String_:
-			// pgquery doesn't preserve quoting info, assume unquoted
-			idents = append(idents, parser.NewIdent(n.String_.Sval, false))
+			idents = append(idents, database.NewIdentWithQuoteDetected(n.String_.Sval))
 		}
 	}
 	return idents, nil
@@ -963,8 +1060,8 @@ func (p PostgresParser) parseTableName(relation *pgquery.RangeVar) (parser.Table
 		return parser.TableName{}, fmt.Errorf("unhandled node in parseTableName: %#v", relation)
 	}
 	return parser.TableName{
-		Schema: parser.NewIdent(relation.Schemaname, false),
-		Name:   parser.NewIdent(relation.Relname, false),
+		Schema: database.NewIdentWithQuoteDetected(relation.Schemaname),
+		Name:   database.NewIdentWithQuoteDetected(relation.Relname),
 	}, nil
 }
 
@@ -972,7 +1069,7 @@ func (p PostgresParser) parseExtensionStmt(stmt *pgquery.CreateExtensionStmt) (p
 	return &parser.DDL{
 		Action: parser.CreateExtension,
 		Extension: &parser.Extension{
-			Name: parser.NewIdent(stmt.Extname, false),
+			Name: database.NewIdentWithQuoteDetected(stmt.Extname),
 		},
 	}, nil
 }
@@ -987,7 +1084,17 @@ func (p PostgresParser) parseAlterTableStmt(stmt *pgquery.AlterTableStmt) (parse
 		return nil, fmt.Errorf("multiple actions are not supported in parseAlterTableStmt")
 	}
 
-	switch node := stmt.Cmds[0].Node.(*pgquery.Node_AlterTableCmd).AlterTableCmd.Def.Node.(type) {
+	cmd := stmt.Cmds[0].Node.(*pgquery.Node_AlterTableCmd).AlterTableCmd
+
+	// Many ALTER TABLE subtypes (e.g. OWNER TO, SET SCHEMA, SET TABLESPACE,
+	// DROP NOT NULL) carry their argument outside Def, leaving Def nil. Guard
+	// against it so unsupported subtypes surface as an error instead of
+	// dereferencing a nil node and crashing.
+	if cmd.Def == nil {
+		return nil, fmt.Errorf("unhandled alter table subtype in parseAlterTableStmt: %v", cmd.Subtype)
+	}
+
+	switch node := cmd.Def.Node.(type) {
 	case *pgquery.Node_Constraint:
 		return p.parseConstraint(node.Constraint, tableName)
 	default:
@@ -1000,7 +1107,7 @@ func (p PostgresParser) parseConstraint(constraint *pgquery.Constraint, tableNam
 	case pgquery.ConstrType_CONSTR_UNIQUE:
 		cols := util.TransformSlice(constraint.Keys, func(key *pgquery.Node) parser.IndexColumn {
 			return parser.IndexColumn{
-				Column:    parser.NewIdent(key.Node.(*pgquery.Node_String_).String_.Sval, false),
+				Column:    database.NewIdentWithQuoteDetected(key.Node.(*pgquery.Node_String_).String_.Sval),
 				Direction: "asc",
 			}
 		})
@@ -1009,7 +1116,7 @@ func (p PostgresParser) parseConstraint(constraint *pgquery.Constraint, tableNam
 			Table:   tableName,
 			NewName: tableName,
 			IndexSpec: &parser.IndexSpec{
-				Name:       parser.NewIdent(constraint.Conname, false),
+				Name:       database.NewIdentWithQuoteDetected(constraint.Conname),
 				Constraint: true,
 				Unique:     true,
 				ConstraintOptions: &parser.ConstraintOptions{
@@ -1070,7 +1177,7 @@ func (p PostgresParser) parseExclusion(constraint *pgquery.Constraint) (*parser.
 			expr = parsedExpr
 		} else {
 			// If there's no expression, just use the column name as an expression
-			expr = &parser.ColName{Name: parser.NewIdent(excludeElement.Name, false)}
+			expr = &parser.ColName{Name: database.NewIdentWithQuoteDetected(excludeElement.Name)}
 		}
 
 		opList := nItems[1].GetList()
@@ -1089,8 +1196,8 @@ func (p PostgresParser) parseExclusion(constraint *pgquery.Constraint) (*parser.
 		whereExpr = expr
 	}
 	return &parser.ExclusionDefinition{
-		ConstraintName: parser.NewIdent(constraint.Conname, false),
-		IndexType:      parser.NewIdent(constraint.GetAccessMethod(), false),
+		ConstraintName: database.NewIdentWithQuoteDetected(constraint.Conname),
+		IndexType:      database.NewIdentWithQuoteDetected(constraint.GetAccessMethod()),
 		Exclusions:     exs,
 		Where:          parser.NewWhere(parser.WhereStr, whereExpr),
 	}, nil
@@ -1099,11 +1206,11 @@ func (p PostgresParser) parseExclusion(constraint *pgquery.Constraint) (*parser.
 func (p PostgresParser) parseForeignKey(constraint *pgquery.Constraint) (*parser.ForeignKeyDefinition, error) {
 	idxCols := util.TransformSlice(constraint.FkAttrs, func(fkAttr *pgquery.Node) parser.Ident {
 		v := fkAttr.Node.(*pgquery.Node_String_).String_.Sval
-		return parser.NewIdent(v, false)
+		return database.NewIdentWithQuoteDetected(v)
 	})
 	refCols := util.TransformSlice(constraint.PkAttrs, func(pkAttr *pgquery.Node) parser.Ident {
 		v := pkAttr.Node.(*pgquery.Node_String_).String_.Sval
-		return parser.NewIdent(v, false)
+		return database.NewIdentWithQuoteDetected(v)
 	})
 
 	refName, err := p.parseTableName(constraint.Pktable)
@@ -1111,7 +1218,7 @@ func (p PostgresParser) parseForeignKey(constraint *pgquery.Constraint) (*parser
 		return nil, err
 	}
 	return &parser.ForeignKeyDefinition{
-		ConstraintName:   parser.NewIdent(constraint.Conname, false),
+		ConstraintName:   database.NewIdentWithQuoteDetected(constraint.Conname),
 		IndexColumns:     idxCols,
 		ReferenceColumns: refCols,
 		ReferenceName:    refName,
@@ -1145,13 +1252,16 @@ func (p PostgresParser) parseFkAction(action string) parser.Ident {
 }
 
 func (p PostgresParser) parseColumnDef(columnDef *pgquery.ColumnDef, tableName parser.TableName) (*parser.ColumnDefinition, *parser.ForeignKeyDefinition, error) {
-	if columnDef.Inhcount != 0 || columnDef.Identity != "" || columnDef.Generated != "" || columnDef.Storage != "" || columnDef.CollClause != nil {
+	if columnDef.Inhcount != 0 || columnDef.Identity != "" || columnDef.Generated != "" || columnDef.Storage != "" {
 		return nil, nil, fmt.Errorf("unhandled node in parseColumnDef: %#v", columnDef)
 	}
 
 	columnType, err := p.parseTypeName(columnDef.TypeName)
 	if err != nil {
 		return nil, nil, err
+	}
+	if columnDef.CollClause != nil {
+		columnType.Collate = collationName(columnDef.CollClause.Collname)
 	}
 
 	var foreignKey *parser.ForeignKeyDefinition
@@ -1184,7 +1294,7 @@ func (p PostgresParser) parseColumnDef(columnDef *pgquery.ColumnDef, tableName p
 			if err != nil {
 				return nil, nil, err
 			}
-			foreignKey.IndexColumns = []parser.Ident{parser.NewIdent(columnDef.Colname, false)}
+			foreignKey.IndexColumns = []parser.Ident{database.NewIdentWithQuoteDetected(columnDef.Colname)}
 		case pgquery.ConstrType_CONSTR_ATTR_DEFERRABLE:
 			foreignKey.ConstraintOptions.Deferrable = true
 		case pgquery.ConstrType_CONSTR_ATTR_NOT_DEFERRABLE:
@@ -1209,7 +1319,7 @@ func (p PostgresParser) parseColumnDef(columnDef *pgquery.ColumnDef, tableName p
 	}
 
 	return &parser.ColumnDefinition{
-		Name: parser.NewIdent(columnDef.Colname, false),
+		Name: database.NewIdentWithQuoteDetected(columnDef.Colname),
 		Type: columnType,
 	}, foreignKey, nil
 }
@@ -1328,9 +1438,9 @@ func (p PostgresParser) parseDefaultValue(rawExpr *pgquery.Node) (*parser.Defaul
 	}
 }
 
-// getRawTypeName extracts the raw type name from a TypeName node with minimal normalization.
-// This preserves type names like "bpchar" instead of normalizing them to "character",
-// but still normalizes PostgreSQL internal names like "int4" to "integer" for consistency.
+// getRawTypeName returns the type name of a cast without the pg_catalog schema, with an internal
+// name such as int4 resolved to integer as the generic parser does, and quoted where the name needs
+// quotes. Other names, such as bpchar and varchar, are kept as is.
 func (p PostgresParser) getRawTypeName(node *pgquery.TypeName) string {
 	if node == nil || node.Names == nil {
 		return ""
@@ -1342,31 +1452,28 @@ func (p PostgresParser) getRawTypeName(node *pgquery.TypeName) string {
 			typeNames = append(typeNames, n.String_.Sval)
 		}
 	}
-
-	// Get the last name, skipping schema prefix like "pg_catalog"
 	if len(typeNames) == 0 {
 		return ""
 	}
-
-	typeName := typeNames[len(typeNames)-1]
-
-	// Normalize PostgreSQL internal type names to SQL standard names
-	// but preserve types like "bpchar" that should not be normalized
-	switch typeName {
-	case "int2":
-		return "smallint"
-	case "int4":
-		return "integer"
-	case "int8":
-		return "bigint"
-	case "float4":
-		return "real"
-	case "float8":
-		return "double precision"
-	default:
-		// Keep the type name as-is (including "bpchar", "timetz", "timestamptz", etc.)
-		return typeName
+	// A keyword such as bit or char is resolved to a pg_catalog name, while the quoted name, which
+	// names another type, is not
+	resolved := typeNames[0] == "pg_catalog"
+	if resolved {
+		typeNames = typeNames[1:]
 	}
+	if len(typeNames) == 1 && typeNames[0] == "char" {
+		return `"char"`
+	}
+	quoted := util.TransformSlice(typeNames, func(name string) string {
+		if !resolved && parser.PostgresTypeNameNeedsQuotes(name) {
+			return parser.QuotePostgresIdent(name)
+		}
+		return name
+	})
+	if len(quoted) == 1 {
+		return parser.PostgresTypeName(quoted[0])
+	}
+	return strings.Join(quoted, ".")
 }
 
 func (p PostgresParser) parseTypeName(node *pgquery.TypeName) (parser.ColumnType, error) {
@@ -1410,7 +1517,12 @@ func (p PostgresParser) parseTypeName(node *pgquery.TypeName) (parser.ColumnType
 				columnType.Type = "boolean"
 			}
 		case "bpchar":
-			columnType.Type = "character"
+			// The character keyword has a length, while bpchar written as such has none
+			if len(node.Typmods) > 0 {
+				columnType.Type = "character"
+			} else {
+				columnType.Type = typeName
+			}
 		case "boolean", "varchar", "interval", "numeric", "timestamp", "time": // TODO: use this pattern more, fixing failed tests as well
 			columnType.Type = typeName
 		case "timetz":
@@ -1440,6 +1552,13 @@ func (p PostgresParser) parseTypeName(node *pgquery.TypeName) (parser.ColumnType
 
 	typmods, err := p.parseTypmods(node.Typmods)
 	if err != nil {
+		// A modifier that is not a list of numbers cannot go into Length and
+		// Scale. PostGIS spells one as geometry(Point,4326). Keep it verbatim so
+		// the column round-trips instead of failing the whole statement.
+		if modifier, ok := p.typmodText(node.Typmods); ok {
+			columnType.TypeModifier = modifier
+			return columnType, nil
+		}
 		return columnType, err
 	}
 	switch len(typmods) {
@@ -1451,6 +1570,25 @@ func (p PostgresParser) parseTypeName(node *pgquery.TypeName) (parser.ColumnType
 	}
 
 	return columnType, nil
+}
+
+// typmodText renders a type modifier that parseTypmods cannot represent as
+// numbers. The parts are joined the way PostgreSQL's format_type() prints them,
+// so that a column declared as geometry(Point,4326) and the same column read
+// back from the catalog produce the same text.
+func (p PostgresParser) typmodText(typmods []*pgquery.Node) (string, bool) {
+	if len(typmods) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(typmods))
+	for _, mod := range typmods {
+		expr, err := p.parseExpr(mod)
+		if err != nil {
+			return "", false
+		}
+		parts = append(parts, parser.String(expr))
+	}
+	return strings.Join(parts, ","), true
 }
 
 func (p PostgresParser) parseTypmods(typmods []*pgquery.Node) ([]*parser.SQLVal, error) {
@@ -1500,7 +1638,7 @@ func (p PostgresParser) parseCheckConstraint(constraint *pgquery.Constraint) (*p
 
 	return &parser.CheckDefinition{
 		Where:          *parser.NewWhere(parser.WhereStr, expr),
-		ConstraintName: parser.NewIdent(constraint.Conname, false),
+		ConstraintName: database.NewIdentWithQuoteDetected(constraint.Conname),
 		NoInherit:      parser.BoolVal(constraint.IsNoInherit),
 	}, nil
 }
@@ -1534,7 +1672,7 @@ func (p PostgresParser) parseCreatePolicyStmt(stmt *pgquery.CreatePolicyStmt) (p
 
 		switch roleSpec.RoleSpec.Roletype {
 		case pgquery.RoleSpecType_ROLESPEC_CSTRING:
-			roles = append(roles, parser.NewIdent(roleSpec.RoleSpec.Rolename, false))
+			roles = append(roles, database.NewIdentWithQuoteDetected(roleSpec.RoleSpec.Rolename))
 		case pgquery.RoleSpecType_ROLESPEC_PUBLIC:
 			roles = append(roles, parser.NewIdent("public", false))
 		default:
@@ -1564,7 +1702,7 @@ func (p PostgresParser) parseCreatePolicyStmt(stmt *pgquery.CreatePolicyStmt) (p
 		Action: parser.CreatePolicy,
 		Table:  tableName,
 		Policy: &parser.Policy{
-			Name:       parser.NewIdent(stmt.PolicyName, false),
+			Name:       database.NewIdentWithQuoteDetected(stmt.PolicyName),
 			Permissive: permissive,
 			Scope:      strings.ToUpper(stmt.CmdName),
 			To:         roles,
@@ -1627,18 +1765,19 @@ func shouldDeleteTypeCast(sourceNode *pgquery.Node, targetType parser.ColumnType
 }
 
 func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statement, error) {
-	if stmt.Objtype != pgquery.ObjectType_OBJECT_TABLE {
-		// For now, only support table grants
-		return nil, fmt.Errorf("only table grants are supported")
+	var objectType string
+	switch stmt.Objtype {
+	case pgquery.ObjectType_OBJECT_TABLE:
+		objectType = "TABLE"
+	case pgquery.ObjectType_OBJECT_SEQUENCE:
+		objectType = "SEQUENCE"
+	default:
+		// For now, only support table and sequence grants
+		return nil, fmt.Errorf("only table and sequence grants are supported")
 	}
 
 	if len(stmt.Objects) == 0 {
 		return nil, fmt.Errorf("no objects specified in grant statement")
-	}
-
-	// Check for unsupported WITH GRANT OPTION
-	if stmt.GrantOption {
-		return nil, validationError{"WITH GRANT OPTION is not supported yet"}
 	}
 
 	// Check for unsupported CASCADE/RESTRICT (for REVOKE)
@@ -1662,16 +1801,21 @@ func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statemen
 			return nil, fmt.Errorf("unexpected object type in grant statement")
 		}
 
-		var privileges []string
+		var privileges []parser.Privilege
 		if stmt.Privileges == nil {
 			// ALL PRIVILEGES case
-			privileges = []string{"ALL"}
+			privileges = []parser.Privilege{parser.NewPrivilege("ALL", nil)}
 		} else {
 			for _, priv := range stmt.Privileges {
 				if accessPriv, ok := priv.Node.(*pgquery.Node_AccessPriv); ok {
-					if accessPriv.AccessPriv.Cols == nil {
-						privileges = append(privileges, strings.ToUpper(accessPriv.AccessPriv.PrivName))
+					// Column-level privilege: GRANT SELECT (col1, col2) ON ...
+					var cols []parser.Ident
+					for _, colNode := range accessPriv.AccessPriv.Cols {
+						if str, ok := colNode.Node.(*pgquery.Node_String_); ok {
+							cols = append(cols, database.NewIdentWithQuoteDetected(str.String_.Sval))
+						}
 					}
+					privileges = append(privileges, parser.NewPrivilege(accessPriv.AccessPriv.PrivName, cols))
 				}
 			}
 		}
@@ -1701,7 +1845,8 @@ func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statemen
 			Privileges:      privileges,
 			TableName:       tableName,
 			Grantees:        grantees,
-			WithGrantOption: false, // Always false since we error on WITH GRANT OPTION above
+			ObjectType:      objectType,
+			WithGrantOption: stmt.GrantOption,
 			CascadeOption:   false, // Always false since we error on CASCADE/RESTRICT above
 		}
 
@@ -1728,4 +1873,41 @@ func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statemen
 	return &parser.MultiStatement{
 		Statements: statements,
 	}, nil
+}
+
+// castType returns the type of a cast. It uses the raw type name from pgquery to preserve "bpchar"
+// instead of "character", which matches what the generic parser produces from ::bpchar syntax.
+func (p PostgresParser) castType(typeName *pgquery.TypeName, columnType parser.ColumnType) *parser.ConvertType {
+	name := p.getRawTypeName(typeName)
+	if name == "" {
+		// Fallback to normalized type if raw extraction fails
+		slog.Debug("Failed to extract raw type name from TypeCast, falling back to normalized type",
+			"normalized_type", columnType.Type,
+			"type_node", fmt.Sprintf("%#v", typeName))
+		name = columnType.Type
+	}
+	// The generic parser keeps the time zone of a type with a precision apart, as in
+	// timestamp(3) with time zone
+	var timeZone string
+	if base, ok := strings.CutSuffix(name, " with time zone"); ok && columnType.Length != nil {
+		name, timeZone = base, " with time zone"
+	}
+	if columnType.Array {
+		name += "[]"
+	}
+	return &parser.ConvertType{
+		Type:     name,
+		Length:   columnType.Length,
+		Scale:    columnType.Scale,
+		Charset:  columnType.Charset,
+		TimeZone: timeZone,
+	}
+}
+
+// collationName returns a collation name as SQL, as the generic parser gives it
+func collationName(names []*pgquery.Node) string {
+	parts := util.TransformSlice(names, func(name *pgquery.Node) string {
+		return parser.PostgresString(parser.NewIdent(name.GetString_().GetSval(), true))
+	})
+	return strings.Join(parts, ".")
 }

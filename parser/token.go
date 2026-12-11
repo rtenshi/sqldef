@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -55,8 +56,10 @@ func ParseDDL(sql string, mode ParserMode) (Statement, error) {
 // Tokenizer is the struct used to generate SQL
 // tokens for the parser.
 type Tokenizer struct {
-	AllowComments        bool
-	lastChar             rune
+	AllowComments bool
+	lastChar      rune
+	// lastSize is the number of bytes of lastChar in buf
+	lastSize             int
 	Position             int
 	lastToken            string
 	LastError            error
@@ -104,6 +107,7 @@ var keywords = map[string]int{
 	"as":                     AS,
 	"asc":                    ASC,
 	"asensitive":             UNUSED,
+	"at":                     AT,
 	"auto_increment":         AUTO_INCREMENT,
 	"auto_random":            AUTO_RANDOM,
 	"autoincrement":          AUTOINCREMENT,
@@ -143,6 +147,7 @@ var keywords = map[string]int{
 	"comment":                COMMENT_KEYWORD,
 	"committed":              COMMITTED,
 	"commit":                 COMMIT,
+	"completion":             COMPLETION,
 	"concurrently":           CONCURRENTLY,
 	"async":                  ASYNC,
 	"condition":              UNUSED,
@@ -186,7 +191,9 @@ var keywords = map[string]int{
 	"desc":                   DESC,
 	"describe":               DESCRIBE,
 	"deterministic":          UNUSED,
+	"disable":                DISABLE,
 	"distance":               DISTANCE,
+	"do":                     DO,
 	"domain":                 DOMAIN,
 	"distinct":               DISTINCT,
 	"distinctrow":            UNUSED,
@@ -200,8 +207,12 @@ var keywords = map[string]int{
 	"enclosed":               UNUSED,
 	"end":                    END,
 	"engine":                 ENGINE,
+	"enable":                 ENABLE,
+	"ends":                   ENDS,
 	"enum":                   ENUM,
 	"euclidean":              EUCLIDEAN,
+	"event":                  EVENT,
+	"every":                  EVERY,
 	"escape":                 ESCAPE,
 	"escaped":                UNUSED,
 	"exclude":                EXCLUDE,
@@ -257,7 +268,7 @@ var keywords = map[string]int{
 	"index":                  INDEX,
 	"infile":                 UNUSED,
 	"input":                  INPUT,
-	"inout":                  UNUSED,
+	"inout":                  INOUT,
 	"inner":                  INNER,
 	"initially":              INITIALLY,
 	"insensitive":            UNUSED,
@@ -291,6 +302,7 @@ var keywords = map[string]int{
 	"language":               LANGUAGE,
 	"leakproof":              LEAKPROOF,
 	"last":                   LAST,
+	"lateral":                LATERAL,
 	"last_insert_id":         LAST_INSERT_ID,
 	"leading":                UNUSED,
 	"leave":                  UNUSED,
@@ -360,13 +372,14 @@ var keywords = map[string]int{
 	"optionally":             UNUSED,
 	"or":                     OR,
 	"order":                  ORDER,
-	"out":                    UNUSED,
+	"out":                    OUT,
 	"outer":                  OUTER,
 	"outfile":                UNUSED,
 	"output":                 OUTPUT,
 	"over":                   OVER,
 	"overlaps":               OVERLAPS,
 	"owned":                  OWNED,
+	"owner":                  OWNER,
 	"paglock":                PAGLOCK,
 	"parallel":               PARALLEL,
 	"parser":                 PARSER,
@@ -378,7 +391,9 @@ var keywords = map[string]int{
 	"point":                  POINT,
 	"policy":                 POLICY,
 	"polygon":                POLYGON,
+	"pragma":                 PRAGMA,
 	"precision":              PRECISION,
+	"preserve":               PRESERVE,
 	"primary":                PRIMARY,
 	"prior":                  PRIOR,
 	"privileges":             PRIVILEGES,
@@ -402,6 +417,7 @@ var keywords = map[string]int{
 	"repeat":                 UNUSED,
 	"repeatable":             REPEATABLE,
 	"replace":                REPLACE,
+	"replica":                REPLICA,
 	"replication":            REPLICATION,
 	"require":                UNUSED,
 	"resignal":               UNUSED,
@@ -418,6 +434,7 @@ var keywords = map[string]int{
 	"rowlock":                ROWLOCK,
 	"rows":                   ROWS,
 	"safe":                   SAFE,
+	"schedule":               SCHEDULE,
 	"schema":                 SCHEMA,
 	"schemas":                UNUSED,
 	"scroll":                 SCROLL,
@@ -426,7 +443,7 @@ var keywords = map[string]int{
 	"select":                 SELECT,
 	"sensitive":              UNUSED,
 	"separator":              SEPARATOR,
-	"sequence":               UNUSED,
+	"sequence":               SEQUENCE,
 	"serial":                 SERIAL,
 	"serializable":           SERIALIZABLE,
 	"session":                SESSION,
@@ -441,6 +458,7 @@ var keywords = map[string]int{
 	"smallint":               SMALLINT,
 	"smallmoney":             SMALLMONEY,
 	"smallserial":            SMALLSERIAL,
+	"slave":                  SLAVE,
 	"spatial":                SPATIAL,
 	"specific":               UNUSED,
 	"sql":                    SQL,
@@ -457,17 +475,17 @@ var keywords = map[string]int{
 	"stable":                 STABLE,
 	"start":                  START,
 	"starting":               UNUSED,
+	"starts":                 STARTS,
+	"statement":              STATEMENT,
 	"status":                 STATUS,
 	"stored":                 STORED,
 	"straight_join":          STRAIGHT_JOIN,
-	"stream":                 STREAM,
 	"strict":                 STRICT,
 	"table":                  TABLE,
 	"tables":                 TABLES,
 	"tablock":                TABLOCK,
 	"terminated":             UNUSED,
 	"text":                   TEXT,
-	"text_pattern_ops":       TEXT_PATTERN_OPS,
 	"than":                   THAN,
 	"then":                   THEN,
 	"time":                   TIME,
@@ -742,6 +760,10 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return tkn.scanBitLiteral()
 			}
 		}
+		if (ch == 'E' || ch == 'e') && tkn.lastChar == '\'' && tkn.mode == ParserModePostgres {
+			tkn.next()
+			return tkn.scanEscapeString()
+		}
 		if ch == 'N' {
 			if tkn.lastChar == '\'' {
 				if tkn.mode == ParserModeMssql {
@@ -767,7 +789,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		case eofChar:
 			return 0, ""
 		case '=', ',', ';', '(', ')', '[', ']', '+', '*', '%', '^', '~':
-			if tkn.mode == ParserModeMssql && ch == '[' {
+			if (tkn.mode == ParserModeMssql || tkn.mode == ParserModeSQLite3) && ch == '[' {
 				return tkn.scanLiteralIdentifier(']')
 			}
 			if tkn.mode == ParserModePostgres && ch == '~' {
@@ -797,6 +819,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		case '|':
 			if tkn.lastChar == '|' {
 				tkn.next()
+				if tkn.mode == ParserModePostgres {
+					return CONCAT, ""
+				}
 				return OR, ""
 			}
 			return int(ch), ""
@@ -955,16 +980,76 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 		tkn.next()
 	}
 	loweredStr := strings.ToLower(buffer.String())
+
+	// Emit AT only when followed by TIME ZONE, so "at" remains usable as an
+	// ordinary identifier (it is not a reserved keyword in any dialect).
+	if loweredStr == "at" && !tkn.peeking {
+		if id1, id2 := tkn.peekTwoTokens(); id1 == TIME && id2 == ZONE {
+			tkn.lastIdentifierQuoted = false
+			return AT, loweredStr
+		}
+	}
+
 	if keywordID, found := keywords[loweredStr]; found {
 		// Context-aware handling for "with" keyword
 		// Only peek if we're not already in a peek operation (prevents infinite recursion)
 		if keywordID == WITH && !tkn.peeking {
-			nextID, _ := tkn.peekToken()
+			nextID, nextStr := tkn.peekToken()
 
 			// If next token is DATA or NO (for "WITH NO DATA"), this is a data option
 			if nextID == DATA || nextID == NO {
 				return WITH_DATA_OPTION, loweredStr
 			}
+			// ORDINALITY is not a keyword, so "WITH ORDINALITY" after a function in FROM would
+			// otherwise be indistinguishable from a table hint. A CTE named ordinality is
+			// followed by "AS (" or a column list instead.
+			if tkn.mode == ParserModePostgres && nextID == ID && strings.EqualFold(nextStr, "ordinality") {
+				next := tkn.peekTokens(3)
+				if !next[0].quoted && next[1].id != '(' && (next[1].id != AS || next[2].id != '(') {
+					return WITH_ORDINALITY, loweredStr
+				}
+			}
+		}
+
+		// PostgreSQL treats KEY as a non-reserved keyword usable as an unquoted
+		// column name. Surface a distinct PG_KEY token so the grammar can accept
+		// `key text NOT NULL` without colliding with MySQL's inline `KEY idx_name (col)`.
+		if keywordID == KEY && tkn.mode == ParserModePostgres {
+			return PG_KEY, loweredStr
+		}
+
+		// PostgreSQL treats `comment` as a non-reserved keyword usable as an
+		// unquoted column name. Surface a distinct PG_COMMENT token so the
+		// grammar can accept it as an identifier — except when followed by ON,
+		// which starts a `COMMENT ON ...` statement that needs COMMENT_KEYWORD.
+		if keywordID == COMMENT_KEYWORD && tkn.mode == ParserModePostgres && !tkn.peeking {
+			if id1, _ := tkn.peekToken(); id1 != ON {
+				return PG_COMMENT, loweredStr
+			}
+		}
+
+		// mode() is PostgreSQL's ordered-set aggregate. Lexing it as an identifier lets the grammar
+		// parse it as a function call without a conflict with MODE as a column name. This also
+		// applies while peeking, so a lookahead sees the same token.
+		if keywordID == MODE && tkn.mode == ParserModePostgres {
+			if id1, _ := tkn.peekToken(); id1 == '(' {
+				tkn.lastIdentifierQuoted = false
+				return ID, loweredStr
+			}
+		}
+
+		// LATERAL is only supported for PostgreSQL, so other dialects keep it usable as an identifier
+		if keywordID == LATERAL && tkn.mode != ParserModePostgres {
+			tkn.lastIdentifierQuoted = false
+			return ID, loweredStr
+		}
+
+		// UNUSED words are MySQL keywords that PostgreSQL does not reserve (e.g. year_month),
+		// so lex them as plain identifiers there. BOTH, LEADING and TRAILING are the exceptions.
+		if keywordID == UNUSED && tkn.mode == ParserModePostgres &&
+			loweredStr != "both" && loweredStr != "leading" && loweredStr != "trailing" {
+			tkn.lastIdentifierQuoted = false
+			return ID, loweredStr
 		}
 
 		// keyword is case-insensitive
@@ -989,10 +1074,33 @@ func (tkn *Tokenizer) scanHex() (int, string) {
 		return LEX_ERROR, buffer.String()
 	}
 	tkn.next()
+	if tkn.mode == ParserModePostgres {
+		// In PostgreSQL x'1F' is a bit-string literal (4 bits/digit), not a byte
+		// string, so emit a BIT_LITERAL to share the b'...' path.
+		return BIT_LITERAL, hexToBits(buffer.String())
+	}
 	if buffer.Len()%2 != 0 {
 		return LEX_ERROR, buffer.String()
 	}
 	return HEX, buffer.String()
+}
+
+// hexToBits expands hex digits to binary, 4 bits per digit ("1F" -> "00011111").
+// Input must be hex digits only (guaranteed by scanMantissa).
+func hexToBits(hex string) string {
+	var buffer strings.Builder
+	buffer.Grow(len(hex) * 4)
+	for i := 0; i < len(hex); i++ {
+		v := digitVal(rune(hex[i]))
+		for shift := 3; shift >= 0; shift-- {
+			if v&(1<<shift) != 0 {
+				buffer.WriteByte('1')
+			} else {
+				buffer.WriteByte('0')
+			}
+		}
+	}
+	return buffer.String()
 }
 
 func (tkn *Tokenizer) scanBitLiteral() (int, string) {
@@ -1118,6 +1226,9 @@ exit:
 }
 
 func (tkn *Tokenizer) scanString(delim rune, typ int) (int, string) {
+	if tkn.mode != ParserModeMysql {
+		return tkn.scanStandardString(typ)
+	}
 	var buffer strings.Builder
 	for {
 		ch := tkn.lastChar
@@ -1176,6 +1287,136 @@ func (tkn *Tokenizer) scanString(delim rune, typ int) (int, string) {
 	return typ, buffer.String()
 }
 
+// scanStandardString scans a string literal of the SQL standard, where only a doubled quote
+// stands for one quote
+func (tkn *Tokenizer) scanStandardString(typ int) (int, string) {
+	var buffer strings.Builder
+	for {
+		switch tkn.lastChar {
+		case eofChar:
+			return LEX_ERROR, buffer.String()
+		case '\'':
+			tkn.next()
+			if tkn.lastChar != '\'' {
+				return typ, buffer.String()
+			}
+		}
+		buffer.WriteRune(tkn.lastChar)
+		tkn.next()
+	}
+}
+
+// scanEscapeString scans a PostgreSQL escape string constant (E'...'), whose backslash escapes are
+// those of C. An octal or hexadecimal escape gives a byte, and a Unicode escape gives a character.
+func (tkn *Tokenizer) scanEscapeString() (int, string) {
+	var buffer strings.Builder
+	for {
+		switch tkn.lastChar {
+		case eofChar:
+			return LEX_ERROR, buffer.String()
+		case '\'':
+			tkn.next()
+			if tkn.lastChar != '\'' {
+				return STRING, buffer.String()
+			}
+		case '\\':
+			tkn.next()
+			switch esc := tkn.lastChar; esc {
+			case eofChar:
+				return LEX_ERROR, buffer.String()
+			case 'b':
+				buffer.WriteByte('\b')
+			case 'f':
+				buffer.WriteByte('\f')
+			case 'n':
+				buffer.WriteByte('\n')
+			case 'r':
+				buffer.WriteByte('\r')
+			case 't':
+				buffer.WriteByte('\t')
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				// PostgreSQL rejects a NUL in a string
+				code, _ := tkn.scanEscapeCode(8, 1, 3)
+				if byte(code) == 0 {
+					return LEX_ERROR, buffer.String()
+				}
+				buffer.WriteByte(byte(code))
+				continue
+			case 'x':
+				tkn.next()
+				if code, ok := tkn.scanEscapeCode(16, 1, 2); ok {
+					if code == 0 {
+						return LEX_ERROR, buffer.String()
+					}
+					buffer.WriteByte(byte(code))
+				} else {
+					buffer.WriteByte('x')
+				}
+				continue
+			case 'u', 'U':
+				tkn.next()
+				r, ok := tkn.scanUnicodeEscape(esc)
+				if !ok || r == 0 {
+					return LEX_ERROR, buffer.String()
+				}
+				buffer.WriteRune(r)
+				continue
+			default:
+				buffer.WriteRune(esc)
+			}
+			tkn.next()
+			continue
+		}
+		buffer.WriteRune(tkn.lastChar)
+		tkn.next()
+	}
+}
+
+// scanUnicodeEscape reads the digits of a \uXXXX or \UXXXXXXXX escape, and the low surrogate that
+// follows a high one
+func (tkn *Tokenizer) scanUnicodeEscape(esc rune) (rune, bool) {
+	digits := 4
+	if esc == 'U' {
+		digits = 8
+	}
+	code, ok := tkn.scanEscapeCode(16, digits, digits)
+	if !ok || !utf16.IsSurrogate(code) {
+		return code, ok && utf8.ValidRune(code)
+	}
+	if tkn.lastChar != '\\' {
+		return 0, false
+	}
+	tkn.next()
+	if next := tkn.lastChar; next == 'u' || next == 'U' {
+		tkn.next()
+		digits = 4
+		if next == 'U' {
+			digits = 8
+		}
+		if low, ok := tkn.scanEscapeCode(16, digits, digits); ok {
+			if r := utf16.DecodeRune(code, low); r != utf8.RuneError {
+				return r, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// scanEscapeCode reads from min to max digits of a character code in base
+func (tkn *Tokenizer) scanEscapeCode(base int, minDigits int, maxDigits int) (rune, bool) {
+	var code rune
+	n := 0
+	for ; n < maxDigits; n++ {
+		d := digitVal(tkn.lastChar)
+		if d >= base {
+			break
+		}
+		code = code*rune(base) + rune(d)
+		tkn.next()
+	}
+	return code, n >= minDigits
+}
+
 // scanDollarQuotedString scans a PostgreSQL dollar-quoted string.
 // Supports both $$...$$ and $tag$...$tag$ styles.
 func (tkn *Tokenizer) scanDollarQuotedString() (int, string) {
@@ -1216,7 +1457,7 @@ func (tkn *Tokenizer) scanDollarQuotedString() (int, string) {
 		if tkn.lastChar == '$' {
 			// Check if this is the start of the closing delimiter
 			savedPos := tkn.bufPos
-			savedChar := tkn.lastChar
+			savedChar, savedSize := tkn.lastChar, tkn.lastSize
 			savedPosition := tkn.Position
 
 			var potentialDelim strings.Builder
@@ -1241,7 +1482,7 @@ func (tkn *Tokenizer) scanDollarQuotedString() (int, string) {
 			// Not the closing delimiter, restore and include in content
 			buffer.WriteString(potentialDelim.String()[:potentialDelim.Len()-1])
 			tkn.bufPos = savedPos
-			tkn.lastChar = savedChar
+			tkn.lastChar, tkn.lastSize = savedChar, savedSize
 			tkn.Position = savedPosition
 			buffer.WriteRune(tkn.lastChar)
 			tkn.next()
@@ -1372,29 +1613,87 @@ func (tkn *Tokenizer) next() {
 		r, size := utf8.DecodeRuneInString(tkn.buf[tkn.bufPos:])
 		tkn.Position += size
 		tkn.lastChar = r
+		tkn.lastSize = size
 		tkn.bufPos += size
 	}
+}
+
+// offset returns the byte offset of the character the tokenizer has read ahead, which is where the
+// last token scanned ends
+func (tkn *Tokenizer) offset() int {
+	if tkn.lastChar == eofChar {
+		return tkn.Position - 1
+	}
+	return tkn.Position - tkn.lastSize
+}
+
+// scanSkippingComments wraps Scan the same way Lex does: SQL comments never
+// count as the "next" token unless AllowComments is set (currently never true
+// in this codebase). Peek callers must use this so a lookahead across a
+// `/* ... */` or `-- ...` sees the same token stream the parser will see.
+func (tkn *Tokenizer) scanSkippingComments() (int, string) {
+	typ, val := tkn.Scan()
+	for typ == COMMENT && !tkn.AllowComments {
+		typ, val = tkn.Scan()
+	}
+	return typ, val
 }
 
 // peekToken peeks ahead to determine the next token
 // without consuming any characters. This is used for context-aware tokenization.
 func (tkn *Tokenizer) peekToken() (int, string) {
 	// Save current state and restore on exit
-	savedLastChar := tkn.lastChar
+	savedLastChar, savedLastSize := tkn.lastChar, tkn.lastSize
 	savedPosition := tkn.Position
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
 
 	defer func() {
 		tkn.peeking = savedPeeking
-		tkn.lastChar = savedLastChar
+		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos
 	}()
 
 	// Set peeking flag to prevent infinite recursion
 	tkn.peeking = true
-	return tkn.Scan()
+	return tkn.scanSkippingComments()
+}
+
+type peekedToken struct {
+	id     int
+	quoted bool
+}
+
+// peekTokens returns the next n tokens without consuming input.
+func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
+	savedLastChar, savedLastSize := tkn.lastChar, tkn.lastSize
+	savedPosition := tkn.Position
+	savedBufPos := tkn.bufPos
+	savedPeeking := tkn.peeking
+	savedQuoted := tkn.lastIdentifierQuoted
+
+	defer func() {
+		tkn.peeking = savedPeeking
+		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
+		tkn.Position = savedPosition
+		tkn.bufPos = savedBufPos
+		tkn.lastIdentifierQuoted = savedQuoted
+	}()
+
+	tkn.peeking = true
+	tokens := make([]peekedToken, n)
+	for i := range tokens {
+		tokens[i].id, _ = tkn.scanSkippingComments()
+		tokens[i].quoted = tkn.lastIdentifierQuoted
+	}
+	return tokens
+}
+
+// peekTwoTokens returns the IDs of the next two tokens without consuming input.
+func (tkn *Tokenizer) peekTwoTokens() (int, int) {
+	next := tkn.peekTokens(2)
+	return next[0].id, next[1].id
 }
 
 // extractMysqlComment extracts the version and SQL from a comment-only query
@@ -1501,4 +1800,68 @@ func (tkn *Tokenizer) scanCustomOp(firstChar rune) (int, string) {
 	}
 
 	return CUSTOM_OP, op
+}
+
+// CreateOrReplace returns a CREATE statement as CREATE OR REPLACE
+func CreateOrReplace(sql string, mode ParserMode) string {
+	tkn := NewTokenizer(sql, mode)
+	typ, _ := tkn.scanSkippingComments()
+	if typ != CREATE {
+		panic(fmt.Sprintf("not a CREATE statement: %s", sql))
+	}
+	end := tkn.offset()
+	if typ, _ := tkn.scanSkippingComments(); typ == OR {
+		return sql
+	}
+	return sql[:end] + " OR REPLACE" + sql[end:]
+}
+
+// EndsWithLineComment reports whether a statement ends with a comment that runs to the end of the
+// line, such as -- or #, which would take in anything written after it on the same line
+func EndsWithLineComment(sql string, mode ParserMode) bool {
+	tkn := NewTokenizer(sql, mode)
+	lastType, lastValue := 0, ""
+	for {
+		typ, val := tkn.Scan()
+		if typ == 0 || typ == LEX_ERROR {
+			break
+		}
+		lastType, lastValue = typ, val
+	}
+	return lastType == COMMENT && !strings.HasPrefix(lastValue, "/*") && !strings.HasSuffix(lastValue, "\n")
+}
+
+// ReplaceViewName returns a CREATE VIEW statement with its view named by name
+func ReplaceViewName(sql string, mode ParserMode, name string) string {
+	tkn := NewTokenizer(sql, mode)
+	for {
+		typ, _ := tkn.scanSkippingComments()
+		if typ == VIEW {
+			break
+		}
+		if typ == 0 {
+			panic(fmt.Sprintf("not a CREATE VIEW statement: %s", sql))
+		}
+	}
+	start := tkn.offset()
+	end := start
+	prev := 0
+	for {
+		typ, val := tkn.scanSkippingComments()
+		// A materialized view names its tablespace after its name, unless the name goes on after a dot
+		if typ == ID && end > start && prev != '.' && strings.EqualFold(val, "tablespace") {
+			typ = 0
+		}
+		if end == start && (typ == IF || typ == NOT || typ == EXISTS) {
+			start = tkn.offset()
+			end = start
+			continue
+		}
+		switch typ {
+		case '(', AS, WITH, USING, 0:
+			return sql[:start] + " " + name + sql[end:]
+		}
+		end = tkn.offset()
+		prev = typ
+	}
 }

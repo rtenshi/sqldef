@@ -1,4 +1,30 @@
 # yaml-language-server: $schema=../../testutil/testcase.schema.json
+CreateTableWithExtensionColumn:
+  # EXTENSION is non-reserved in PostgreSQL, so it is valid as a column name.
+  # https://www.postgresql.org/docs/current/sql-keywords-appendix.html
+  desired: |
+    CREATE TABLE t (
+      extension text
+    );
+
+CreateTableWithStatementColumn:
+  # STATEMENT is non-reserved in PostgreSQL, so it is valid as a column name.
+  # https://www.postgresql.org/docs/current/sql-keywords-appendix.html
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      statement text
+    );
+
+CreateTableWithModeColumn:
+  # MODE is non-reserved in PostgreSQL, so it is valid as a column name.
+  # https://www.postgresql.org/docs/current/sql-keywords-appendix.html
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      mode text
+    );
+
 CreateTable:
   desired: |
     CREATE TABLE users (
@@ -248,4 +274,502 @@ DropOneTableWithCommentKeepAnother:
     );
     COMMENT ON TABLE "public"."foo" IS 'foo table';
 
+ColumnNamedKeyIdempotent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      key text NOT NULL,
+      PRIMARY KEY (id, key)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      key text NOT NULL,
+      PRIMARY KEY (id, key)
+    );
+  up: ""
+  down: ""
+
+ColumnNamedKeyAddedAlongsideFunction:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE OR REPLACE FUNCTION set_updated_at() RETURNS TRIGGER AS $$
+    BEGIN NEW.updated_at = CURRENT_TIMESTAMP; RETURN NEW; END;
+    $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE OR REPLACE FUNCTION set_updated_at() RETURNS TRIGGER AS $$
+    BEGIN NEW.updated_at = CURRENT_TIMESTAMP; RETURN NEW; END;
+    $$ LANGUAGE plpgsql;
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      key text NOT NULL,
+      PRIMARY KEY (id, key)
+    );
+  up: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      key text NOT NULL,
+      PRIMARY KEY (id, key)
+    );
+  down: |
+    DROP TABLE public.users;
+
+ColumnNamedCommentIdempotent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text,
+      PRIMARY KEY (id)
+    );
+  up: ""
+  down: ""
+
+ColumnNamedCommentWithIdentityPrimaryKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE posts (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      comment text
+    );
+  desired: |
+    CREATE TABLE posts (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      comment text
+    );
+  up: ""
+  down: ""
+
+ColumnNamedCommentInIndex:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text NOT NULL
+    );
+  desired: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text NOT NULL
+    );
+    CREATE INDEX idx_posts_comment ON posts (id, comment);
+  up: |
+    CREATE INDEX idx_posts_comment ON public.posts (id, comment);
+  down: |
+    DROP INDEX public.idx_posts_comment;
+
+ColumnNamedCommentInPrimaryKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text NOT NULL,
+      PRIMARY KEY (id, comment)
+    );
+  desired: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text NOT NULL,
+      PRIMARY KEY (id, comment)
+    );
+  up: ""
+  down: ""
+
+ColumnNamedCommentInPartialIndex:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text
+    );
+  desired: |
+    CREATE TABLE posts (
+      id bigint NOT NULL,
+      comment text
+    );
+    CREATE INDEX idx_posts_comment_present ON posts (id) WHERE comment IS NOT NULL;
+  up: |
+    CREATE INDEX idx_posts_comment_present ON public.posts (id) WHERE comment is not null;
+  down: |
+    DROP INDEX public.idx_posts_comment_present;
+
+AddColumnWithStringConcatDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t ();
+  desired: |
+    CREATE TABLE t (
+      s varchar(64) NOT NULL DEFAULT ('a' || 'b')
+    );
+  up: |
+    ALTER TABLE public.t ADD COLUMN s varchar(64) NOT NULL DEFAULT 'a' || 'b';
+  down: |
+    ALTER TABLE public.t DROP COLUMN s;
+
+AddCheckConstraintWithStringConcat:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      s text NOT NULL
+    );
+  desired: |
+    CREATE TABLE t (
+      s text NOT NULL,
+      CONSTRAINT s_prefixed CHECK (length(s || '_suffix') > 7)
+    );
+  up: |
+    ALTER TABLE public.t ADD CONSTRAINT s_prefixed CHECK (length(s || '_suffix') > 7);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT s_prefixed;
+
+CreateTableWithStringConcatQuotedColumn:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      "MyCol" text NOT NULL,
+      CONSTRAINT mycol_non_empty CHECK (length("MyCol" || '_x') > 2)
+    );
+
+ColumnDefaultIsNotDistinctFrom:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE settings (
+      id integer,
+      enabled boolean DEFAULT (current_setting('app.mode', true) IS NOT DISTINCT FROM 'on')
+    );
+
+ColumnDefaultNotIsDistinctFrom:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE settings (
+      id integer,
+      enabled boolean DEFAULT (NOT (current_setting('app.mode', true) IS DISTINCT FROM 'on'))
+    );
+
+AddColumnWithIsNotDistinctFromDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE settings (
+      id integer
+    );
+  desired: |
+    CREATE TABLE settings (
+      id integer,
+      enabled boolean DEFAULT (current_setting('app.mode', true) IS NOT DISTINCT FROM 'on')
+    );
+  up: |
+    ALTER TABLE public.settings ADD COLUMN enabled boolean DEFAULT current_setting('app.mode', true) is not distinct from 'on';
+  down: |
+    ALTER TABLE public.settings DROP COLUMN enabled;
+
+ColumnExpressionsWithFloatCasts:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      a int CHECK (a::float > 0),
+      d double precision DEFAULT 1::float,
+      e double precision[] DEFAULT ARRAY[1]::double precision[],
+      f real DEFAULT 1.5::float(10),
+      g jsonb DEFAULT jsonb_build_object('version', 1::integer),
+      h double precision GENERATED ALWAYS AS (a::float) STORED
+    );
+
+ColumnExpressionsWithVarcharCasts:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (b text CHECK (length(b::varchar) > 1));
+    CREATE INDEX t_b ON t ((b::varchar));
+
+ColumnExpressionsWithVarcharLengthCast:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (c text CHECK (c::varchar(3) = 'x'));
+
+CheckWithTypedLiteralsInOtherCase:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      id uuid CHECK (id <> 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid),
+      ts timestamp CHECK (ts < 'Infinity'::timestamp)
+    );
+    CREATE VIEW v AS SELECT id FROM t WHERE ts > 'Infinity'::timestamp AND id <> 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid;
+
+ChangeCheckEnumLiteralCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('Active', 'active');
+    CREATE TABLE users (m mood, CONSTRAINT m_check CHECK (m <> 'Active'));
+  desired: |
+    CREATE TYPE mood AS ENUM ('Active', 'active');
+    CREATE TABLE users (m mood, CONSTRAINT m_check CHECK (m <> 'active'));
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT m_check;
+    ALTER TABLE public.users ADD CONSTRAINT m_check CHECK (m <> 'active');
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT m_check;
+    ALTER TABLE public.users ADD CONSTRAINT m_check CHECK (m <> 'Active');
+
+ChangeCheckJsonKeyCaseUnderCast:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (data jsonb, CONSTRAINT c CHECK ((data->>'Count')::integer > 0));
+  desired: |
+    CREATE TABLE t (data jsonb, CONSTRAINT c CHECK ((data->>'count')::integer > 0));
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT c;
+    ALTER TABLE public.t ADD CONSTRAINT c CHECK ((data ->> 'count')::integer > 0);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT c;
+    ALTER TABLE public.t ADD CONSTRAINT c CHECK ((data ->> 'Count')::integer > 0);
+
+ChangeCheckVarcharCastLength:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (c text CONSTRAINT c_check CHECK (c::varchar(3) = 'x'));
+  desired: |
+    CREATE TABLE t (c text CONSTRAINT c_check CHECK (c::varchar(5) = 'x'));
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT c_check;
+    ALTER TABLE public.t ADD CONSTRAINT c_check CHECK (c::character varying(5) = 'x');
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT c_check;
+    ALTER TABLE public.t ADD CONSTRAINT c_check CHECK (c::character varying(3) = 'x');
+
 # GiST index with tstzrange type
+
+NoOpVarcharLengthCastsOnVarcharColumn:
+  desired: |
+    CREATE TABLE t (id int, c character varying(10), CONSTRAINT k CHECK (c::character varying(10) IN ('a', 'b')));
+    CREATE POLICY p ON t FOR SELECT USING (c::character varying(10) = 'x');
+    CREATE INDEX t_i ON t (id) WHERE c::character varying(10) = 'x';
+    CREATE VIEW v AS SELECT id FROM t WHERE c::character varying(10) = 'x';
+
+NoOpVarcharLengthCastsOnVarcharColumnQuoteAware:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id int, c character varying(10), CONSTRAINT k CHECK (c::character varying(10) IN ('a', 'b')));
+    CREATE POLICY p ON t FOR SELECT USING (c::character varying(10) = 'x');
+    CREATE INDEX t_i ON t (id) WHERE c::character varying(10) = 'x';
+    CREATE VIEW v AS SELECT id FROM t WHERE c::character varying(10) = 'x';
+
+AddTruncatingVarcharCastsOfColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id int, name varchar(20), n text, CONSTRAINT c1 CHECK (name <> 'abc'), CONSTRAINT c2 CHECK (n <> 'abc'));
+    CREATE POLICY p ON t FOR SELECT USING (n = 'x');
+    CREATE INDEX i1 ON t ((name::varchar(5)));
+    CREATE INDEX i2 ON t (id) WHERE n = 'abc';
+    CREATE VIEW v AS SELECT id FROM t WHERE n = 'abc';
+  desired: |
+    CREATE TABLE t (id int, name varchar(20), n text, CONSTRAINT c1 CHECK (name::varchar(3) <> 'abc'), CONSTRAINT c2 CHECK (n::varchar(3) <> 'abc'));
+    CREATE POLICY p ON t FOR SELECT USING (n::varchar(3) = 'x');
+    CREATE INDEX i1 ON t ((name::varchar(10)));
+    CREATE INDEX i2 ON t (id) WHERE n::varchar(3) = 'abc';
+    CREATE VIEW v AS SELECT id FROM t WHERE n::varchar(3) = 'abc';
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT c1;
+    ALTER TABLE public.t DROP CONSTRAINT c2;
+    ALTER TABLE public.t ADD CONSTRAINT c1 CHECK (name::character varying(3) <> 'abc');
+    ALTER TABLE public.t ADD CONSTRAINT c2 CHECK (n::character varying(3) <> 'abc');
+    DROP POLICY p ON public.t;
+    CREATE POLICY p ON t FOR SELECT USING (n::varchar(3) = 'x');
+    CREATE OR REPLACE VIEW v AS SELECT id FROM t WHERE n::varchar(3) = 'abc';
+    DROP INDEX public.i1;
+    CREATE INDEX i1 ON public.t ((name::varchar(10)));
+    DROP INDEX public.i2;
+    CREATE INDEX i2 ON public.t (id) WHERE n::varchar(3) = 'abc';
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT c1;
+    ALTER TABLE public.t DROP CONSTRAINT c2;
+    ALTER TABLE public.t ADD CONSTRAINT c1 CHECK (name <> 'abc');
+    ALTER TABLE public.t ADD CONSTRAINT c2 CHECK (n <> 'abc');
+    DROP POLICY p ON public.t;
+    CREATE POLICY p ON t FOR SELECT USING (n = 'x');
+    CREATE OR REPLACE VIEW v AS SELECT id FROM t WHERE n = 'abc';
+    DROP INDEX public.i1;
+    CREATE INDEX i1 ON public.t ((name::varchar(5)));
+    DROP INDEX public.i2;
+    CREATE INDEX i2 ON public.t (id) WHERE n = 'abc';
+
+WidenVarcharColumnUnderTruncatingCheckCast:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id int, name varchar(10), CONSTRAINT k CHECK (name::varchar(10) <> ''));
+  desired: |
+    CREATE TABLE t (id int, name varchar(20), CONSTRAINT k CHECK (name::varchar(10) <> ''));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN name TYPE varchar(20);
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (name::character varying(10) <> '');
+  down: |
+    ALTER TABLE public.t ALTER COLUMN name TYPE varchar(10);
+
+StringLiteralsKeepBackslashesAndDoubleQuotes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (s text DEFAULT 'a"b\c', CONSTRAINT k CHECK (s ~ '^\d+$'));
+  desired: |
+    CREATE TABLE t (s text DEFAULT 'a"b\cd', CONSTRAINT k CHECK (s ~ '^\d*$'));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN s SET DEFAULT 'a"b\cd';
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (s ~ '^\d*$');
+  down: |
+    ALTER TABLE public.t ALTER COLUMN s SET DEFAULT 'a"b\c';
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (s ~ '^\d+$');
+
+EscapeStringConstantsMatchTheirValues:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (s text DEFAULT 'x	y\z''q', u text DEFAULT 'AAé');
+  desired: |
+    CREATE TABLE t (s text DEFAULT E'x\ty\\z\'q', u text DEFAULT e'\101\x41é');
+  up: ""
+  down: ""
+
+ChangeEscapeStringConstantDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (s text DEFAULT E'a\\b');
+  desired: |
+    CREATE TABLE t (s text DEFAULT E'a\\b\nc');
+  up: |
+    ALTER TABLE public.t ALTER COLUMN s SET DEFAULT 'a\b
+    c';
+  down: |
+    ALTER TABLE public.t ALTER COLUMN s SET DEFAULT 'a\b';
+
+StringLiteralsKeepBackslashesInLegacyMode:
+  current: |
+    CREATE TABLE t (s text DEFAULT 'a\b', CONSTRAINT k CHECK (s ~ '^\w+$'));
+  desired: |
+    CREATE TABLE t (s text DEFAULT 'a\bc', CONSTRAINT k CHECK (s ~ '^\w*$'));
+  up: |
+    ALTER TABLE "public"."t" ALTER COLUMN "s" SET DEFAULT 'a\bc';
+    ALTER TABLE "public"."t" DROP CONSTRAINT "k";
+    ALTER TABLE "public"."t" ADD CONSTRAINT "k" CHECK (s ~ '^\w*$');
+  down: |
+    ALTER TABLE "public"."t" ALTER COLUMN "s" SET DEFAULT 'a\b';
+    ALTER TABLE "public"."t" DROP CONSTRAINT "k";
+    ALTER TABLE "public"."t" ADD CONSTRAINT "k" CHECK (s ~ '^\w+$');
+
+FunctionBodyWithBackslash:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f() RETURNS text LANGUAGE sql AS 'SELECT ''a\b''::text';
+
+ReservedWordNamesInIndexAndView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE "order" (id int, "select" int);
+    CREATE INDEX o_i ON "order" ("select") WHERE "select" <> 1;
+    CREATE VIEW v AS SELECT o."select", 'a\b' AS s FROM "order" o;
+  desired: |
+    CREATE TABLE "order" (id int, "select" int);
+    CREATE INDEX o_i ON "order" ("select") WHERE "select" <> 2;
+    CREATE VIEW v AS SELECT o."select", 'a\b' AS s2 FROM "order" o;
+
+CastsToTypesNamedWithoutKeywords:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TYPE "Mood" AS ENUM ('A', 'B');
+    CREATE TABLE t (
+      id int,
+      m text,
+      n bigint,
+      CONSTRAINT k1 CHECK (m::mood IS NOT NULL),
+      CONSTRAINT k2 CHECK (m::public."Mood" IS NOT NULL),
+      CONSTRAINT k3 CHECK (id::int8 > 0),
+      CONSTRAINT k4 CHECK (n::pg_catalog.int4 > 0),
+      CONSTRAINT k5 CHECK (m::pg_catalog.text <> ''),
+      CONSTRAINT k6 CHECK (id::"int8" > 0 AND m::pg_catalog."text" <> '')
+    );
+    CREATE INDEX t_n ON t ((n::int4));
+    CREATE VIEW v AS SELECT id::float8 AS f, m::"Mood" AS mm, (n::text || '+00')::timestamptz::text AS ts FROM t;
+
+ChangeCastToTypeNamedWithoutKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TYPE mood2 AS ENUM ('a', 'b');
+    CREATE TABLE t (m text, CONSTRAINT k CHECK (m::mood IS NOT NULL));
+  desired: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TYPE mood2 AS ENUM ('a', 'b');
+    CREATE TABLE t (m text, CONSTRAINT k CHECK (m::mood2 IS NOT NULL));
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (m::mood2 is not null);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (m::mood is not null);
+
+ColumnTypesNamedByTheirAliases:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a integer, b bigint, c double precision, d real, e smallint, f boolean, g timestamp with time zone);
+  desired: |
+    CREATE TABLE t (a int4, b int8, c float8, d float4, e int2, f bool, g timestamptz);
+  up: ""
+  down: ""
+
+ChangeCaseOfQuotedCastType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('a');
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE TABLE t (m text, CONSTRAINT k CHECK (m::"Mood" IS NOT NULL));
+  desired: |
+    CREATE TYPE "Mood" AS ENUM ('a');
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE TABLE t (m text, CONSTRAINT k CHECK (m::"mood" IS NOT NULL));
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (m::mood is not null);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT k;
+    ALTER TABLE public.t ADD CONSTRAINT k CHECK (m::"Mood" is not null);
+
+QuotedArrayAndQualifiedCastTypes:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE "Mood" AS ENUM ('a');
+    CREATE TYPE s.int4 AS ENUM ('a');
+    CREATE TABLE t (m text[], n text, CONSTRAINT k1 CHECK (m::"Mood"[] IS NOT NULL), CONSTRAINT k2 CHECK (n::s.int4 IS NOT NULL));
+
+ColumnNamedLikeValueKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id integer);
+  desired: |
+    CREATE TABLE t (id integer, "user" text, "current_date" date);
+  up: |
+    ALTER TABLE public.t ADD COLUMN "user" text;
+    ALTER TABLE public.t ADD COLUMN "current_date" date;
+  down: |
+    ALTER TABLE public.t DROP COLUMN "current_date";
+    ALTER TABLE public.t DROP COLUMN "user";
+
+CreateTableEndingWithLineComment:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id integer) -- trailing
+    ;
+    CREATE TABLE u (id integer);
+  up: |
+    CREATE TABLE t (id integer) -- trailing
+    ;
+    CREATE TABLE u (id integer);
+  down: |
+    DROP TABLE public.t;
+    DROP TABLE public.u;

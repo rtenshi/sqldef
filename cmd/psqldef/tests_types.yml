@@ -255,6 +255,177 @@ RenameEnumValueWithSchema:
   down: |
     ALTER TYPE "myschema"."status" ADD VALUE 'pending';
 
+ChangeColumnTypeFromTextToEnum:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE EXTENSION IF NOT EXISTS citext;
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status_text text NOT NULL,
+      status_varchar varchar(20) NOT NULL,
+      status_citext citext NOT NULL,
+      status_name name NOT NULL
+    );
+  desired: |
+    CREATE EXTENSION IF NOT EXISTS citext;
+    CREATE TYPE item_status AS ENUM ('active', 'inactive');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status_text item_status NOT NULL,
+      status_varchar item_status NOT NULL,
+      status_citext item_status NOT NULL,
+      status_name item_status NOT NULL
+    );
+  up: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive');
+    ALTER TABLE public.items ALTER COLUMN status_text TYPE item_status USING status_text::item_status;
+    ALTER TABLE public.items ALTER COLUMN status_varchar TYPE item_status USING status_varchar::item_status;
+    ALTER TABLE public.items ALTER COLUMN status_citext TYPE item_status USING status_citext::item_status;
+    ALTER TABLE public.items ALTER COLUMN status_name TYPE item_status USING status_name::item_status;
+  down: |
+    ALTER TABLE public.items ALTER COLUMN status_text TYPE text;
+    ALTER TABLE public.items ALTER COLUMN status_varchar TYPE varchar(20);
+    ALTER TABLE public.items ALTER COLUMN status_citext TYPE citext;
+    ALTER TABLE public.items ALTER COLUMN status_name TYPE name;
+    DROP TYPE public.item_status;
+
+ChangeColumnTypeFromTextWithDefaultToEnum:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status text NOT NULL DEFAULT 'pending'
+    );
+  desired: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status item_status NOT NULL DEFAULT 'pending'
+    );
+  up: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE item_status USING status::item_status;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'pending';
+  down: |
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE text;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'pending';
+    DROP TYPE public.item_status;
+
+ChangeColumnTypeFromTextToEnumAddingDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status text NOT NULL
+    );
+  desired: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status item_status NOT NULL DEFAULT 'pending'
+    );
+  up: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    ALTER TABLE public.items ALTER COLUMN status TYPE item_status USING status::item_status;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'pending';
+  down: |
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE text;
+    DROP TYPE public.item_status;
+
+ChangeColumnTypeFromTextWithDefaultToEnumDroppingDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status text NOT NULL DEFAULT 'pending'
+    );
+  desired: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status item_status NOT NULL
+    );
+  up: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive');
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE item_status USING status::item_status;
+  down: |
+    ALTER TABLE public.items ALTER COLUMN status TYPE text;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'pending';
+    DROP TYPE public.item_status;
+
+ChangeColumnTypeFromTextWithDefaultToEnumChangingDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status text NOT NULL DEFAULT 'active'
+    );
+  desired: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status item_status NOT NULL DEFAULT 'pending'
+    );
+  up: |
+    CREATE TYPE item_status AS ENUM ('active', 'inactive', 'pending');
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE item_status USING status::item_status;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'pending';
+  down: |
+    ALTER TABLE public.items ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.items ALTER COLUMN status TYPE text;
+    ALTER TABLE public.items ALTER COLUMN status SET DEFAULT 'active';
+    DROP TYPE public.item_status;
+
+ChangeColumnTypeFromEnumToDifferentEnum:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE old_status AS ENUM ('a', 'b');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status old_status NOT NULL
+    );
+  desired: |
+    CREATE TYPE new_status AS ENUM ('a', 'b');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status new_status NOT NULL
+    );
+  up: |
+    CREATE TYPE new_status AS ENUM ('a', 'b');
+    ALTER TABLE public.items ALTER COLUMN status TYPE new_status USING status::text::new_status;
+    DROP TYPE public.old_status;
+  down: |
+    CREATE TYPE old_status AS ENUM ('a', 'b');
+    ALTER TABLE public.items ALTER COLUMN status TYPE old_status USING status::text::old_status;
+    DROP TYPE public.new_status;
+
+ChangeColumnTypeFromEnumWithSchemaToText:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA myschema;
+    CREATE TYPE myschema.item_status AS ENUM ('active', 'inactive');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status myschema.item_status NOT NULL
+    );
+  desired: |
+    CREATE SCHEMA myschema;
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status text NOT NULL
+    );
+  up: |
+    ALTER TABLE public.items ALTER COLUMN status TYPE text;
+    DROP TYPE myschema.item_status;
+  down: |
+    CREATE TYPE myschema.item_status AS ENUM ('active', 'inactive');
+    ALTER TABLE public.items ALTER COLUMN status TYPE myschema.item_status USING status::myschema.item_status;
+
 EnumTypeDefaultIdempotent:
   legacy_ignore_quotes: false
   current: |
@@ -273,3 +444,307 @@ EnumTypeDefaultIdempotent:
     );
   up: ""
   down: ""
+
+RenameEnumType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeLineComment:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status -- @renamed from=order_state
+    AS ENUM ('pending', 'shipped');
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentAfterOpenParen:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status AS ENUM ( /* @renamed from=order_state */ 'pending', 'shipped');
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeLineCommentAfterOpenParen:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status AS ENUM ( -- @renamed from=order_state
+      'pending',
+      'shipped'
+    );
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentOnOwnLine:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status AS ENUM (
+      /* @renamed from=order_state */
+      'pending',
+      'shipped'
+    );
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeToKeywordName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+  up: |
+    ALTER TYPE public.order_state RENAME TO status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public."status";
+
+RenameEnumTypeWithValueRenameAndAddValue:
+  min_version: '12'
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipping');
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM (
+      'pending',
+      'shipped' /* @renamed from=shipping */,
+      'delivered'
+    );
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+    ALTER TYPE public.order_status RENAME VALUE 'shipping' TO 'shipped';
+    ALTER TYPE public.order_status ADD VALUE 'delivered';
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipping');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeWithReferencingColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    CREATE TABLE orders (
+      id bigint NOT NULL PRIMARY KEY,
+      status order_state NOT NULL DEFAULT 'pending',
+      prev_status order_state
+    );
+    CREATE TABLE shipments (
+      id bigint NOT NULL PRIMARY KEY,
+      status order_state
+    );
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+    CREATE TABLE orders (
+      id bigint NOT NULL PRIMARY KEY,
+      status order_status NOT NULL DEFAULT 'pending',
+      prev_status order_status
+    );
+    CREATE TABLE shipments (
+      id bigint NOT NULL PRIMARY KEY,
+      status order_status
+    );
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    ALTER TABLE public.orders ALTER COLUMN status DROP DEFAULT;
+    ALTER TABLE public.orders ALTER COLUMN status TYPE order_state USING status::text::order_state;
+    ALTER TABLE public.orders ALTER COLUMN status SET DEFAULT 'pending';
+    ALTER TABLE public.orders ALTER COLUMN prev_status TYPE order_state USING prev_status::text::order_state;
+    ALTER TABLE public.shipments ALTER COLUMN status TYPE order_state USING status::text::order_state;
+    DROP TYPE public.order_status;
+
+RenameEnumTypeWithSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA myschema;
+    CREATE TYPE myschema.item_state AS ENUM ('active', 'inactive');
+  desired: |
+    CREATE SCHEMA myschema;
+    CREATE TYPE myschema.item_status /* @renamed from=item_state */ AS ENUM ('active', 'inactive');
+  up: |
+    ALTER TYPE myschema.item_state RENAME TO item_status;
+  down: |
+    CREATE TYPE myschema.item_state AS ENUM ('active', 'inactive');
+    DROP TYPE myschema.item_status;
+
+RenameEnumTypeOldTypeNotFound:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status /* @renamed from=missing_state */ AS ENUM ('pending', 'shipped');
+  up: |
+    CREATE TYPE order_status /* @renamed from=missing_state */ AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_state;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentBeforeTypeKeywordIgnored:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE /* @renamed from=order_state */ TYPE order_status AS ENUM ('pending', 'shipped');
+  up: |
+    CREATE /* @renamed from=order_state */ TYPE order_status AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_state;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentBeforeTypeNameIgnored:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE /* @renamed from=order_state */ order_status AS ENUM ('pending', 'shipped');
+  up: |
+    CREATE TYPE /* @renamed from=order_state */ order_status AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_state;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentAfterAsIgnored:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status AS /* @renamed from=order_state */ ENUM ('pending', 'shipped');
+  up: |
+    CREATE TYPE order_status AS /* @renamed from=order_state */ ENUM ('pending', 'shipped');
+    DROP TYPE public.order_state;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeCommentAfterEnumIgnored:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status AS ENUM /* @renamed from=order_state */ ('pending', 'shipped');
+  up: |
+    CREATE TYPE order_status AS ENUM /* @renamed from=order_state */ ('pending', 'shipped');
+    DROP TYPE public.order_state;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeFirstAcceptedCommentWins:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ( /* @renamed from=other_state */
+      'pending',
+      'shipped'
+    );
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    CREATE TYPE order_state AS ENUM ('pending', 'shipped');
+    DROP TYPE public.order_status;
+
+RenameEnumTypeKeepingComment:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state /* @renamed from=order_status */ AS ENUM ('pending', 'shipped');
+    COMMENT ON TYPE order_state IS 'order lifecycle';
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+    COMMENT ON TYPE order_status IS 'order lifecycle';
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+  down: |
+    ALTER TYPE public.order_status RENAME TO order_state;
+
+RenameEnumTypeDroppingComment:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE order_state /* @renamed from=order_status */ AS ENUM ('pending', 'shipped');
+    COMMENT ON TYPE order_state IS 'order lifecycle';
+  desired: |
+    CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+  up: |
+    ALTER TYPE public.order_state RENAME TO order_status;
+    COMMENT ON TYPE public.order_status IS NULL;
+  down: |
+    ALTER TYPE public.order_status RENAME TO order_state;
+    COMMENT ON TYPE public.order_state IS 'order lifecycle';
+
+RenameEnumTypeWithSchemaQualifiedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA myschema;
+    CREATE TYPE myschema.item_state AS ENUM ('active', 'inactive');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status myschema.item_state
+    );
+  desired: |
+    CREATE SCHEMA myschema;
+    CREATE TYPE myschema.item_status /* @renamed from=item_state */ AS ENUM ('active', 'inactive');
+    CREATE TABLE items (
+      id bigint NOT NULL PRIMARY KEY,
+      status myschema.item_status
+    );
+  up: |
+    ALTER TYPE myschema.item_state RENAME TO item_status;
+  down: |
+    CREATE TYPE myschema.item_state AS ENUM ('active', 'inactive');
+    ALTER TABLE public.items ALTER COLUMN status TYPE myschema.item_state USING status::text::myschema.item_state;
+    DROP TYPE myschema.item_status;
+AddEnumValueWithQuote:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('ok', 'it''s');
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'it''s', 'can''t');
+  up: |
+    ALTER TYPE public.mood ADD VALUE 'can''t';
+  down: ""
+# FIXME: the generic parser drops the quotes of a schema-qualified column type, so the column is
+# altered to public.Mood, which PostgreSQL folds to public.mood
+# ColumnOfQualifiedQuotedEnumType:
+#   legacy_ignore_quotes: false
+#   desired: |
+#     CREATE TYPE "Mood" AS ENUM ('a');
+#     CREATE TABLE t (m public."Mood");
+RenameEnumValueToValueWithQuote:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('ok', 'pending');
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'it''s' /* @renamed from=pending */);
+  up: |
+    ALTER TYPE public.mood RENAME VALUE 'pending' TO 'it''s';
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'pending';

@@ -44,11 +44,6 @@ CreateOrReplaceFunctionWithTrigger:
       BEFORE INSERT OR UPDATE ON device_tests
       FOR EACH ROW EXECUTE FUNCTION check_test_type_requires_permit();
   up: |
-    CREATE TABLE device_tests (
-      id serial PRIMARY KEY,
-      test_type text,
-      permit text
-    );
     CREATE OR REPLACE FUNCTION check_test_type_requires_permit()
       RETURNS TRIGGER AS
     $$
@@ -59,6 +54,11 @@ CreateOrReplaceFunctionWithTrigger:
       RETURN NEW;
     END;
     $$ LANGUAGE plpgsql;
+    CREATE TABLE device_tests (
+      id serial PRIMARY KEY,
+      test_type text,
+      permit text
+    );
     CREATE TRIGGER enforce_required_permit before insert OR update ON public.device_tests FOR EACH ROW EXECUTE FUNCTION check_test_type_requires_permit();
   down: |
     DROP TRIGGER enforce_required_permit ON public.device_tests;
@@ -371,3 +371,400 @@ CreateOrReplaceFunctionNamedIncrement:
     $$ LANGUAGE plpgsql;
   up: ""
   down: ""
+
+# Argument DEFAULT values and modes: ensures functions with default-valued
+# arguments parse on the generic parser without falling back to pgquery (which
+# silently drops the function and triggers a spurious DROP on the next apply).
+CreateFunctionWithDefaultArgs:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE OR REPLACE FUNCTION concat_with_default(
+      count int DEFAULT 1,
+      sep text DEFAULT '-'
+    ) RETURNS text AS $$
+    BEGIN
+      RETURN '';
+    END
+    $$ LANGUAGE plpgsql VOLATILE;
+  desired: |
+    CREATE OR REPLACE FUNCTION concat_with_default(
+      count int DEFAULT 1,
+      sep text DEFAULT '-'
+    ) RETURNS text AS $$
+    BEGIN
+      RETURN '';
+    END
+    $$ LANGUAGE plpgsql VOLATILE;
+  up: ""
+  down: ""
+
+# Changing only the body of an existing function uses CREATE OR REPLACE, so it
+# converges without dropping (and works even with enable_drop: false).
+FunctionBodyChangeUsesCreateOrReplace:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION add_one(x integer) RETURNS integer AS $$ BEGIN RETURN x + 1; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION add_one(x integer) RETURNS integer AS $$ BEGIN RETURN x + 2; END; $$ LANGUAGE plpgsql;
+  up: |
+    CREATE OR REPLACE FUNCTION add_one(x integer) RETURNS integer AS $$ BEGIN RETURN x + 2; END; $$ LANGUAGE plpgsql;
+  down: |
+    CREATE OR REPLACE FUNCTION add_one(x integer) RETURNS integer AS $$ BEGIN RETURN x + 1; END; $$ LANGUAGE plpgsql;
+
+# Changing the return type cannot go through CREATE OR REPLACE (PostgreSQL
+# rejects it), so the function is dropped and recreated.
+FunctionReturnTypeChangeDropsAndRecreates:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION get_val() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION get_val() RETURNS text AS $$ BEGIN RETURN 'x'; END; $$ LANGUAGE plpgsql;
+  up: |
+    DROP FUNCTION public.get_val();
+    CREATE FUNCTION get_val() RETURNS text AS $$ BEGIN RETURN 'x'; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.get_val();
+    CREATE FUNCTION get_val() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+
+FunctionReturnTypeChangeRecreateIsHeldBackWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION get_val() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION get_val() RETURNS text AS $$ BEGIN RETURN 'x'; END; $$ LANGUAGE plpgsql;
+  up: |
+    -- Skipped: DROP FUNCTION public.get_val();
+    -- Skipped: CREATE FUNCTION get_val() RETURNS text AS $$ BEGIN RETURN 'x'; END; $$ LANGUAGE plpgsql;
+  down: ""
+
+FunctionArgTypeChangeRecreateIsHeldBackWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION twice(x integer) RETURNS integer AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION twice(x bigint) RETURNS bigint AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  up: |
+    -- Skipped: DROP FUNCTION public.twice(integer);
+    -- Skipped: CREATE FUNCTION twice(x bigint) RETURNS bigint AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  down: ""
+
+# Changing an argument type cannot go through CREATE OR REPLACE (it would
+# create an overload instead of replacing), so drop and recreate.
+FunctionArgTypeChangeDropsAndRecreates:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION twice(x integer) RETURNS integer AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION twice(x bigint) RETURNS bigint AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  up: |
+    DROP FUNCTION public.twice(integer);
+    CREATE FUNCTION twice(x bigint) RETURNS bigint AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.twice(bigint);
+    CREATE FUNCTION twice(x integer) RETURNS integer AS $$ BEGIN RETURN x * 2; END; $$ LANGUAGE plpgsql;
+
+# Even when the desired statement already says OR REPLACE, a signature change
+# still needs DROP first; OR REPLACE alone would error (return type) or create
+# an overload (argument types).
+FunctionOrReplaceWithReturnTypeChangeDropsFirst:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION fmt_val() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE OR REPLACE FUNCTION fmt_val() RETURNS text AS $$ BEGIN RETURN 'v'; END; $$ LANGUAGE plpgsql;
+  up: |
+    DROP FUNCTION public.fmt_val();
+    CREATE OR REPLACE FUNCTION fmt_val() RETURNS text AS $$ BEGIN RETURN 'v'; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.fmt_val();
+    CREATE FUNCTION fmt_val() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+
+# RETURNS TABLE(...) loses its column list in parsing, so a change to a
+# table-returning function always drops and recreates (OR REPLACE could not be
+# proven safe, and PostgreSQL rejects it when the columns differ).
+FunctionReturnsTableChangeDropsAndRecreates:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION list_items() RETURNS TABLE(id integer) AS $$ SELECT 1 $$ LANGUAGE sql;
+  desired: |
+    CREATE FUNCTION list_items() RETURNS TABLE(id integer, label text) AS $$ SELECT 1, 'a'::text $$ LANGUAGE sql;
+  up: |
+    DROP FUNCTION public.list_items();
+    CREATE FUNCTION list_items() RETURNS TABLE(id integer, label text) AS $$ SELECT 1, 'a'::text $$ LANGUAGE sql;
+  down: |
+    DROP FUNCTION public.list_items();
+    CREATE FUNCTION list_items() RETURNS TABLE(id integer) AS $$ SELECT 1 $$ LANGUAGE sql;
+
+# Overloaded functions (same name, different argument types) are matched and
+# replaced independently; neither is dropped or lost during dependency sorting.
+OverloadedFunctionsBothReplacedInPlace:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 2; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'b'; END; $$ LANGUAGE plpgsql;
+  up: |
+    CREATE OR REPLACE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 2; END; $$ LANGUAGE plpgsql;
+    CREATE OR REPLACE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'b'; END; $$ LANGUAGE plpgsql;
+  down: |
+    CREATE OR REPLACE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE OR REPLACE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+
+OverloadedFunctionUnmatchedRecreateIsHeldBackWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION ovl(a bigint) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  up: |
+    -- Skipped: DROP FUNCTION public.ovl(integer);
+    -- Skipped: CREATE FUNCTION ovl(a bigint) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  down: ""
+
+OverloadedFunctionAddedKeepsExistingOverload:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  up: |
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.ovl(text);
+
+OverloadedFunctionArgTypeChangeDropsAndRecreatesOnlyThatOverload:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION ovl(a bigint) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  up: |
+    DROP FUNCTION public.ovl(integer);
+    CREATE FUNCTION ovl(a bigint) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.ovl(bigint);
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+
+OverloadedFunctionReturnTypeChangeDropsAndRecreatesOnlyThatOverload:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION ovl(a integer) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION ovl(a text) RETURNS text AS $$ BEGIN RETURN 'a'; END; $$ LANGUAGE plpgsql;
+  up: |
+    DROP FUNCTION public.ovl(integer);
+    CREATE FUNCTION ovl(a integer) RETURNS bigint AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+  down: |
+    DROP FUNCTION public.ovl(integer);
+    CREATE FUNCTION ovl(a integer) RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+
+FunctionReferencingATableOfTheSameSchema:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE OR REPLACE FUNCTION public.count_t() RETURNS bigint
+     LANGUAGE sql
+     STABLE
+    AS $function$
+        SELECT count(*) FROM t
+    $function$;
+
+    CREATE TABLE t (
+      a bigint
+    );
+
+FunctionWithOutParameterAndCanonicalReturnTypeIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_out(IN a int, OUT b int) RETURNS integer AS $$
+    BEGIN
+      b := a;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithOutParameterAndAliasedReturnTypeIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_out(IN a int, OUT b int) RETURNS int AS $$
+    BEGIN
+      b := a;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithOutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_out(IN a int, OUT b int) AS $$
+    BEGIN
+      b := a;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithInoutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_inout(INOUT a int) AS $$
+    BEGIN
+      a := a + 1;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithMultipleOutParametersAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_record(OUT b int, OUT c int) AS $$
+    BEGIN
+      b := 1;
+      c := 2;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithVariadicParameterAndAliasedReturnTypeIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_variadic(VARIADIC a int[]) RETURNS int AS $$
+    BEGIN
+      RETURN array_length(a, 1);
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionReturningSetofWithAliasedElementTypeIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_setof(OUT b int) RETURNS SETOF int AS $$
+    SELECT 1
+    $$ LANGUAGE sql;
+
+FunctionWithOmittedReturnsBodyChangeIsReplacedInPlace:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE FUNCTION f_out(IN a int, OUT b int) AS $$
+    BEGIN
+      b := a;
+    END
+    $$ LANGUAGE plpgsql;
+  desired: |
+    CREATE FUNCTION f_out(IN a int, OUT b int) AS $$
+    BEGIN
+      b := a + 1;
+    END
+    $$ LANGUAGE plpgsql;
+  up: |
+    CREATE OR REPLACE FUNCTION f_out(IN a int, OUT b int) AS $$
+    BEGIN
+      b := a + 1;
+    END
+    $$ LANGUAGE plpgsql;
+  down: |
+    CREATE OR REPLACE FUNCTION f_out(IN a int, OUT b int) AS $$
+    BEGIN
+      b := a;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithTimezoneQualifiedOutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_tz(IN a int, OUT b timestamp with time zone) AS $$
+    BEGIN
+      b := now();
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithArrayOutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_array(OUT b int[]) AS $$
+    BEGIN
+      b := ARRAY[1];
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionWithTimezoneQualifiedArrayOutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_tz_array(OUT b timestamptz[]) AS $$
+    BEGIN
+      b := ARRAY[now()];
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionReturningSetofArrayIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_setof_array() RETURNS SETOF int[] AS $$
+    SELECT ARRAY[1]
+    $$ LANGUAGE sql;
+
+FunctionWithFloatOutParameterAndOmittedReturnsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f_float(OUT b float) AS $$
+    BEGIN
+      b := 1;
+    END
+    $$ LANGUAGE plpgsql;
+
+FunctionArgTypeOnlyChangeDropsAndRecreates:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION label_of(x jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  desired: |
+    CREATE FUNCTION label_of(x integer) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  up: |
+    DROP FUNCTION public.label_of(jsonb);
+    CREATE FUNCTION label_of(x integer) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  down: |
+    DROP FUNCTION public.label_of(integer);
+    CREATE FUNCTION label_of(x jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+
+FunctionArgAddedOnlyDropsAndRecreates:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION label_of(x jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  desired: |
+    CREATE FUNCTION label_of(x jsonb, y text) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  up: |
+    DROP FUNCTION public.label_of(jsonb);
+    CREATE FUNCTION label_of(x jsonb, y text) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  down: |
+    DROP FUNCTION public.label_of(jsonb, text);
+    CREATE FUNCTION label_of(x jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+
+FunctionArgNameAddedOnlyReplaces:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION label_of(jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+  desired: |
+    CREATE FUNCTION label_of(x jsonb) RETURNS text AS $$ SELECT 'x' $$ LANGUAGE sql;
+
+# Dropping an overloaded function needs the argument types: a bare
+# DROP FUNCTION is rejected with "function name is not unique" (42725), and the
+# failure takes the whole apply with it.
+DropOverloadedFunctionsNamesArgumentTypes:
+  legacy_ignore_quotes: false
+  enable_drop: true
+  current: |
+    CREATE FUNCTION calc(a integer) RETURNS integer AS $$ BEGIN RETURN a * 2; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION calc(a integer, b integer) RETURNS integer AS $$ BEGIN RETURN a + b; END; $$ LANGUAGE plpgsql;
+  desired: ""
+  up: |
+    DROP FUNCTION public.calc(integer);
+    DROP FUNCTION public.calc(integer, integer);
+  down: |
+    CREATE FUNCTION calc(a integer) RETURNS integer AS $$ BEGIN RETURN a * 2; END; $$ LANGUAGE plpgsql;
+    CREATE FUNCTION calc(a integer, b integer) RETURNS integer AS $$ BEGIN RETURN a + b; END; $$ LANGUAGE plpgsql;

@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/sqldef/sqldef/v3"
 	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/database/mysql"
 	"github.com/sqldef/sqldef/v3/parser"
@@ -190,6 +192,44 @@ func TestMysqldefDryRun(t *testing.T) {
 	assert.Equal(t, expectedApply, apply)
 }
 
+func TestMysqldefCheck(t *testing.T) {
+	resetTestDatabase()
+	mustMysqlExec("mysqldef_test", "CREATE TABLE users (id bigint NOT NULL);")
+
+	// Case 1: schema in sync -> exit 0, "Nothing is modified"
+	tu.WriteFile("schema.sql", "CREATE TABLE users (\n  id bigint NOT NULL\n);")
+	noChange := mustExecuteMySQLDef(t, "mysqldef_test", "--check", "--file", "schema.sql")
+	assert.Equal(t, "-- Nothing is modified --\n", noChange)
+
+	// Case 2: schema differs -> exit 2, DDL printed under "-- dry run --" header,
+	// and the database is NOT modified.
+	tu.WriteFile("schema.sql", "CREATE TABLE users (\n  id bigint NOT NULL,\n  name varchar(40)\n);")
+	out, err := executeMySQLDef("mysqldef_test", "--check", "--file", "schema.sql")
+	exitErr, isExitErr := err.(*exec.ExitError)
+	if !isExitErr {
+		t.Fatalf("expected ExitError from --check when schema differs, got err=%v", err)
+	}
+	assert.Equal(t, sqldef.CheckExitCode, exitErr.ExitCode(),
+		"--check should exit with sqldef.CheckExitCode when DDL would be applied")
+	expected := tu.StripHeredoc(`
+		-- dry run --
+		BEGIN;
+		ALTER TABLE ` + "`users`" + ` ADD COLUMN ` + "`name`" + ` varchar(40) AFTER ` + "`id`" + `;
+		COMMIT;
+	`)
+	assert.Equal(t, expected, out)
+
+	// Re-running --check must still report the same diff, proving the database
+	// was not modified by the first --check invocation.
+	out2, err2 := executeMySQLDef("mysqldef_test", "--check", "--file", "schema.sql")
+	exitErr2, isExitErr2 := err2.(*exec.ExitError)
+	if !isExitErr2 {
+		t.Fatalf("expected ExitError from second --check, got err=%v", err2)
+	}
+	assert.Equal(t, sqldef.CheckExitCode, exitErr2.ExitCode())
+	assert.Equal(t, expected, out2, "second --check must report the same diff (DB unchanged)")
+}
+
 func TestMysqldefExport(t *testing.T) {
 	if os.Getenv("MYSQL_FLAVOR") == "tidb" {
 		t.Skip("TiDB does not support triggers")
@@ -288,6 +328,24 @@ func TestMysqldefConfigInlineEnableDrop(t *testing.T) {
 
 	outConfigInline := mustExecuteMySQLDef(t, "mysqldef_test", "--config-inline", "enable_drop: true", "--file", "schema.sql")
 	assert.Equal(t, expectedOutput, outConfigInline)
+}
+
+func TestMysqldefDisableDdlTransactionFlag(t *testing.T) {
+	resetTestDatabase()
+	ddl := "CREATE TABLE users (\n  name varchar(40)\n);\n"
+	tu.WriteFile("schema.sql", ddl)
+
+	out := mustExecuteMySQLDef(t, "mysqldef_test", "--disable-ddl-transaction", "--file", "schema.sql")
+	assert.Equal(t, applyPrefix+ddl, out)
+}
+
+func TestMysqldefConfigInlineDisableDdlTransaction(t *testing.T) {
+	resetTestDatabase()
+	ddl := "CREATE TABLE users (\n  name varchar(40)\n);\n"
+	tu.WriteFile("schema.sql", ddl)
+
+	out := mustExecuteMySQLDef(t, "mysqldef_test", "--config-inline", "disable_ddl_transaction: true", "--file", "schema.sql")
+	assert.Equal(t, applyPrefix+ddl, out)
 }
 
 func TestMysqldefSkipView(t *testing.T) {
@@ -472,6 +530,127 @@ func TestMysqldefConfigIncludesLock(t *testing.T) {
 
 }
 
+func TestMysqldefConfigIncludesAlgorithmAndLockOnBulkAlterSkipped(t *testing.T) {
+	if os.Getenv("MYSQL_FLAVOR") == "tidb" {
+		t.Skip("TiDB has collation handling differences")
+	}
+	resetTestDatabase()
+
+	createTable := tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  name varchar(255) COLLATE utf8mb4_bin DEFAULT NULL
+		);
+		`,
+	)
+	assertApplyOutput(t, createTable, wrapWithTransaction(createTable))
+	assertApplyOutput(t, createTable, nothingModified)
+
+	createTable = tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  new_column varchar(255) COLLATE utf8mb4_bin DEFAULT NULL
+		);
+		`,
+	)
+
+	tu.WriteFile("schema.sql", createTable)
+	tu.WriteFile("config.yml", "algorithm: inplace\nlock: none\nbulk_alter: true")
+
+	apply := mustExecuteMySQLDef(t, "mysqldef_test", "--config", "config.yml", "--file", "schema.sql")
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+	ALTER TABLE `+"`users`"+` ADD COLUMN `+"`new_column` "+`varchar(255) COLLATE utf8mb4_bin DEFAULT null `+"AFTER `id`, "+`ALGORITHM=INPLACE, LOCK=NONE;
+	-- Skipped: ALTER TABLE `+"`users`"+` DROP COLUMN `+"`name`"+`, ALGORITHM=INPLACE, LOCK=NONE;
+	`)), apply)
+}
+
+func TestMysqldefConfigIncludesAlgorithmAndLockOnIndexRecreationSkipped(t *testing.T) {
+	if os.Getenv("MYSQL_FLAVOR") == "tidb" {
+		t.Skip("TiDB has collation handling differences")
+	}
+	resetTestDatabase()
+
+	createTable := tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  name varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+		  KEY index_name (name)
+		);
+		`,
+	)
+	assertApplyOutput(t, createTable, wrapWithTransaction(createTable))
+	assertApplyOutput(t, createTable, nothingModified)
+
+	createTable = tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  name varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+		  UNIQUE KEY index_name (name)
+		);
+		`,
+	)
+
+	tu.WriteFile("schema.sql", createTable)
+	tu.WriteFile("config.yml", "algorithm: inplace\nlock: none")
+
+	apply := mustExecuteMySQLDef(t, "mysqldef_test", "--config", "config.yml", "--file", "schema.sql")
+	assert.Equal(t, applyPrefix+tu.StripHeredoc(`
+	-- Skipped: ALTER TABLE `+"`users`"+` DROP INDEX `+"`index_name`"+`, ALGORITHM=INPLACE, LOCK=NONE;
+	-- Skipped: ALTER TABLE `+"`users`"+` ADD UNIQUE KEY `+"`index_name` (`name`)"+`, ALGORITHM=INPLACE, LOCK=NONE;
+	`), apply)
+}
+
+func TestMysqldefConfigIncludesAlgorithmAndLockOnPartitions(t *testing.T) {
+	resetTestDatabase()
+
+	createTable := tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  PRIMARY KEY (id)
+		)
+		PARTITION BY RANGE (id)
+		(PARTITION p0 VALUES LESS THAN (10));
+		`,
+	)
+	assertApplyOptionsOutput(t, createTable, wrapWithTransaction(createTable))
+
+	createTable = tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  PRIMARY KEY (id)
+		)
+		PARTITION BY RANGE (id)
+		(PARTITION p0 VALUES LESS THAN (10),
+		 PARTITION p1 VALUES LESS THAN (20));
+		`,
+	)
+
+	tu.WriteFile("schema.sql", createTable)
+	tu.WriteFile("config.yml", "algorithm: inplace\nlock: none")
+
+	apply := mustExecuteMySQLDef(t, "mysqldef_test", "--config", "config.yml", "--file", "schema.sql")
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+	ALTER TABLE `+"`users`"+` ADD PARTITION (PARTITION p1 VALUES LESS THAN (20));
+	`)), apply)
+
+	createTable = tu.StripHeredoc(`
+		CREATE TABLE users (
+		  id int UNSIGNED NOT NULL,
+		  PRIMARY KEY (id)
+		)
+		PARTITION BY RANGE (id)
+		(PARTITION p0 VALUES LESS THAN (10));
+		`,
+	)
+
+	tu.WriteFile("schema.sql", createTable)
+
+	apply = mustExecuteMySQLDef(t, "mysqldef_test", "--config", "config.yml", "--enable-drop", "--file", "schema.sql")
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+	ALTER TABLE `+"`users`"+` DROP PARTITION p1;
+	`)), apply)
+}
+
 func TestMysqldefHelp(t *testing.T) {
 	_, err := tu.Execute("./mysqldef", "--help")
 	if err != nil {
@@ -482,6 +661,20 @@ func TestMysqldefHelp(t *testing.T) {
 	if err == nil {
 		t.Errorf("no database must be error, but successfully got: %s", out)
 	}
+}
+
+func TestParseOptionsDisableDdlTransactionFlag(t *testing.T) {
+	dbConfig, options := parseOptions([]string{"testdb", "--export", "--disable-ddl-transaction"})
+
+	assert.True(t, dbConfig.DisableDdlTransaction)
+	assert.True(t, options.Config.DisableDdlTransaction)
+}
+
+func TestParseOptionsDisableDdlTransactionFlagOverridesConfig(t *testing.T) {
+	dbConfig, options := parseOptions([]string{"testdb", "--export", "--config-inline", "disable_ddl_transaction: false", "--disable-ddl-transaction"})
+
+	assert.True(t, dbConfig.DisableDdlTransaction)
+	assert.True(t, options.Config.DisableDdlTransaction)
 }
 
 // waitForMySQL waits for MySQL to be ready for connections with retry logic.

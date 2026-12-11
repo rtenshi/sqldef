@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -50,12 +51,30 @@ type Options struct {
 	CurrentFile string
 	DryRun      bool
 	Export      bool
+	Check       bool // Like --dry-run, but exit 2 when DDL would be applied (CI gate).
 	BeforeApply string
 	Config      database.GeneratorConfig
 }
 
+// CheckExitCode is the exit code returned by --check when the database schema
+// diverges from the desired schema (i.e. one or more DDL statements would have
+// been applied). Matches the convention of diff(1) and `terraform plan -detailed-exitcode`.
+const CheckExitCode = 2
+
 // Main function shared by all commands
 func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options) {
+	if generatorMode == schema.GeneratorModePostgres {
+		if options.Config.ManagesOwnersImplicitly() {
+			slog.Warn("manage.owner is not set, so ownership of all roles is managed because manage.privilege or managed_roles is set. From psqldef v4, an unset manage.owner will not manage ownership. Set manage.owner to true, false, or a list of role names.")
+		}
+	} else {
+		if options.Config.ManageOwner != nil {
+			slog.Warn("manage.owner is supported only by psqldef and will be ignored")
+		}
+		// Only PostgreSQL has owners; privilege management must not turn owner declarations on.
+		options.Config.ManageOwner = &database.ManageOwnerConfig{}
+	}
+
 	// Set the generator config on the database for privilege filtering
 	// Note: MySQL will populate MysqlLowerCaseTableNames from the server
 	db.SetGeneratorConfig(options.Config)
@@ -83,9 +102,11 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 			if err != nil {
 				log.Fatal(err)
 			}
-			ddls = schema.FilterTables(ddls, options.Config)
-			ddls = schema.FilterViews(ddls, options.Config)
+			ddls = schema.FilterObjects(ddls, options.Config, generatorMode, defaultSchema)
+			ddls = schema.FilterOwners(ddls, options.Config)
 			ddls = schema.FilterPrivileges(ddls, options.Config)
+			ddls = schema.FilterExtensions(ddls, options.Config)
+			ddls = schema.FilterFunctions(ddls, options.Config, defaultSchema)
 			for i, ddl := range ddls {
 				if i > 0 {
 					fmt.Println()
@@ -107,7 +128,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		return
 	}
 
-	if options.DryRun || len(options.CurrentFile) > 0 {
+	if options.DryRun || options.Check || len(options.CurrentFile) > 0 {
 		dryRunDB, err := database.NewDryRunDatabase(db)
 		if err != nil {
 			log.Fatal(err)
@@ -119,6 +140,11 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 	err = database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, database.StdoutLogger{})
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if options.Check {
+		// Schema is out of sync: signal to CI without erroring.
+		os.Exit(CheckExitCode)
 	}
 }
 

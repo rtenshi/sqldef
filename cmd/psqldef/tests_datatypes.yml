@@ -45,6 +45,96 @@ CreateTableChangeDefaultBoolean:
     ALTER TABLE "public"."test" ALTER COLUMN "col" SET DEFAULT false;
   down: |
     ALTER TABLE "public"."test" ALTER COLUMN "col" SET DEFAULT true;
+CreateTableChangeDefaultTimestampWithTimeZoneCast:
+  # Regression: a DEFAULT whose cast carries a time zone modifier must keep it
+  # when SET DEFAULT is regenerated. Dropping "with time zone" stores a
+  # different type (without time zone) while dry-run reports no diff.
+  current: |
+    CREATE TABLE test (
+      a timestamp(0) with time zone NOT NULL DEFAULT (clock_timestamp())::timestamp(0) with time zone
+    );
+  desired: |
+    CREATE TABLE test (
+      a timestamp(0) with time zone NOT NULL DEFAULT (now())::timestamp(0) with time zone
+    );
+  up: |
+    ALTER TABLE "public"."test" ALTER COLUMN "a" SET DEFAULT now()::timestamp(0) with time zone;
+  down: |
+    ALTER TABLE "public"."test" ALTER COLUMN "a" SET DEFAULT clock_timestamp()::timestamp(0) with time zone;
+CreateTableDefaultTimestampWithTimeZoneCastIdempotent:
+  desired: |
+    CREATE TABLE test (
+      a timestamp(0) with time zone NOT NULL DEFAULT (now())::timestamp(0) with time zone
+    );
+AddColumnDefaultTimestampWithTimeZoneCast:
+  # ADD COLUMN runs through the same default serialization as SET DEFAULT, so the
+  # timezone modifier must be kept there too.
+  current: |
+    CREATE TABLE test (
+      id integer
+    );
+  desired: |
+    CREATE TABLE test (
+      id integer,
+      a timestamp(0) with time zone NOT NULL DEFAULT (now())::timestamp(0) with time zone
+    );
+  up: |
+    ALTER TABLE "public"."test" ADD COLUMN "a" timestamp(0) WITH TIME ZONE NOT NULL DEFAULT now()::timestamp(0) with time zone;
+  down: |
+    ALTER TABLE "public"."test" DROP COLUMN "a";
+AddColumnDefaultTimestampWithTimeZoneArrayCast:
+  # An array cast carries the [] suffix in the type name, so the timezone
+  # modifier has to be emitted before it: timestamp with time zone[], not
+  # timestamp[] with time zone, which does not parse.
+  current: |
+    CREATE TABLE test (
+      id integer
+    );
+  desired: |
+    CREATE TABLE test (
+      id integer,
+      a timestamptz[] DEFAULT '{}'::timestamptz[]
+    );
+  up: |
+    ALTER TABLE "public"."test" ADD COLUMN "a" timestamp WITH TIME ZONE[] DEFAULT '{}'::timestamp with time zone[];
+  down: |
+    ALTER TABLE "public"."test" DROP COLUMN "a";
+ChangeDefaultCastTimeZoneOnly:
+  current: |
+    CREATE TABLE test (
+      a timestamp(0) with time zone DEFAULT (now())::timestamp(0)
+    );
+  desired: |
+    CREATE TABLE test (
+      a timestamp(0) with time zone DEFAULT (now())::timestamp(0) with time zone
+    );
+  up: |
+    ALTER TABLE public.test ALTER COLUMN a SET DEFAULT now()::timestamp(0) with time zone;
+  down: |
+    ALTER TABLE public.test ALTER COLUMN a SET DEFAULT now()::timestamp(0);
+  legacy_ignore_quotes: false
+ChangeDefaultCastTypeOnFunctionCall:
+  current: |
+    CREATE TABLE test (
+      a text DEFAULT now()::date
+    );
+  desired: |
+    CREATE TABLE test (
+      a text DEFAULT now()::text
+    );
+  up: |
+    ALTER TABLE public.test ALTER COLUMN a SET DEFAULT now()::text;
+  down: |
+    ALTER TABLE public.test ALTER COLUMN a SET DEFAULT now()::date;
+  legacy_ignore_quotes: false
+DefaultSameTypeCastOnFunctionCall:
+  desired: |
+    CREATE TABLE test (
+      a uuid DEFAULT gen_random_uuid()::uuid,
+      b text DEFAULT upper('a')::text,
+      c text DEFAULT gen_random_uuid()::uuid::text
+    );
+  legacy_ignore_quotes: false
 NullCast:
   desired: |
     CREATE TABLE public.test (
@@ -534,6 +624,34 @@ ChangeDefaultExpressionWithAddition:
     ALTER TABLE "public"."foo" ALTER COLUMN "expires_at" SET DEFAULT current_timestamp + '3 days'::interval;
   down: |
     ALTER TABLE "public"."foo" ALTER COLUMN "expires_at" SET DEFAULT current_timestamp + '1 day'::interval;
+ChangeDefaultIntervalTypedLiteral:
+  current: |
+    CREATE TABLE public.foo (
+      ttl interval DEFAULT interval '1 day'
+    );
+  desired: |
+    CREATE TABLE public.foo (
+      ttl interval DEFAULT interval '2 days'
+    );
+  up: |
+    ALTER TABLE public.foo ALTER COLUMN ttl SET DEFAULT '2 days'::interval;
+  down: |
+    ALTER TABLE public.foo ALTER COLUMN ttl SET DEFAULT '1 day'::interval;
+  legacy_ignore_quotes: false
+ChangeDefaultNowPlusIntervalTypedLiteral:
+  current: |
+    CREATE TABLE public.foo (
+      expires_at timestamp with time zone DEFAULT now() + interval '1 day'
+    );
+  desired: |
+    CREATE TABLE public.foo (
+      expires_at timestamp with time zone DEFAULT now() + interval '3 days'
+    );
+  up: |
+    ALTER TABLE public.foo ALTER COLUMN expires_at SET DEFAULT now() + '3 days'::interval;
+  down: |
+    ALTER TABLE public.foo ALTER COLUMN expires_at SET DEFAULT now() + '1 day'::interval;
+  legacy_ignore_quotes: false
 CaseWithoutArgument:
   desired: |
     CREATE TABLE permissions (
@@ -558,6 +676,177 @@ CollateOnColumn:
           (users.name collate "ja-JP-x-icu") as name
     from users;
 
+ColumnCollateAfterOtherConstraints:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id integer NOT NULL,
+      name text NOT NULL COLLATE "C",
+      code text DEFAULT '' COLLATE "C"
+    );
+
+AddColumnWithCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id integer NOT NULL);
+  desired: |
+    CREATE TABLE users (id integer NOT NULL, name text COLLATE "C");
+  up: |
+    ALTER TABLE public.users ADD COLUMN name text COLLATE "C";
+  down: |
+    ALTER TABLE public.users DROP COLUMN name;
+
+ChangeColumnTypeKeepsCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name varchar(10) COLLATE "C");
+  desired: |
+    CREATE TABLE users (name varchar(20) COLLATE "C");
+  up: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE varchar(20) COLLATE "C";
+  down: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE varchar(10) COLLATE "C";
+
+ChangeColumnCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name text COLLATE "C");
+  desired: |
+    CREATE TABLE users (name text COLLATE "POSIX");
+  up: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE text COLLATE "POSIX";
+  down: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE text COLLATE "C";
+
+ChangeColumnTypeKeepsOmittedCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name varchar(10) COLLATE "C");
+  desired: |
+    CREATE TABLE users (name varchar(20));
+  up: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE varchar(20) COLLATE "C";
+  down: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE varchar(10) COLLATE "C";
+
+ChangeColumnCollationToDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name text COLLATE "C");
+  desired: |
+    CREATE TABLE users (name text COLLATE "default");
+  up: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE text COLLATE "default";
+  down: |
+    ALTER TABLE public.users ALTER COLUMN name TYPE text COLLATE "C";
+
+RenameColumnAndChangeCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (old text COLLATE "C");
+  desired: |
+    CREATE TABLE users (nm text COLLATE "POSIX" -- @renamed from=old
+    );
+  up: |
+    ALTER TABLE public.users RENAME COLUMN old TO nm;
+    ALTER TABLE public.users ALTER COLUMN nm TYPE text COLLATE "POSIX";
+  down: |
+    ALTER TABLE public.users ADD COLUMN old text COLLATE "C";
+    ALTER TABLE public.users DROP COLUMN nm;
+
+ChangeDefaultStringLiteralCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name text DEFAULT lower('ABC'));
+  desired: |
+    CREATE TABLE users (name text DEFAULT lower('abc'));
+  up: |
+    ALTER TABLE public.users ALTER COLUMN name SET DEFAULT lower('abc');
+  down: |
+    ALTER TABLE public.users ALTER COLUMN name SET DEFAULT lower('ABC');
+
+DefaultWithNestedFunctionQualifiedByDefaultSchema:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION gen_code() RETURNS text AS $$ SELECT 'c' $$ LANGUAGE sql;
+    CREATE TABLE users (code text DEFAULT (public.gen_code() || '-x'));
+
+ChangeDefaultCastOfNegatedColumnFreeExpression:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (amount integer DEFAULT (-1)::integer, label text DEFAULT (-length('ab'))::text);
+  desired: |
+    CREATE TABLE users (amount integer DEFAULT (-1)::integer, label text DEFAULT (-length('abc'))::text);
+  up: |
+    ALTER TABLE public.users ALTER COLUMN label SET DEFAULT (-length('abc'))::text;
+  down: |
+    ALTER TABLE public.users ALTER COLUMN label SET DEFAULT (-length('ab'))::text;
+
+ColumnOfCollatedDomainRestatingItsCollation:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE DOMAIN d AS text COLLATE "C";
+    CREATE TABLE t (a d COLLATE "C");
+
+ChangeColumnFromCollatedTextToDomainKeepsCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE DOMAIN d AS text;
+    CREATE TABLE t (a text COLLATE "C");
+  desired: |
+    CREATE DOMAIN d AS text;
+    CREATE TABLE t (a d);
+  up: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE d COLLATE "C";
+  down: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE text COLLATE "C";
+
+ColumnWithUnquotedAndQualifiedCollations:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (a text COLLATE UCS_BASIC, b text COLLATE pg_catalog."C");
+
+ChangeColumnFromCollatedTextToEnum:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE users (s text COLLATE "C");
+  desired: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE users (s mood);
+  up: |
+    ALTER TABLE public.users ALTER COLUMN s TYPE mood USING s::mood;
+  down: |
+    ALTER TABLE public.users ALTER COLUMN s TYPE text COLLATE "C";
+
+ColumnOfCollatedDomainWithDefaultCollation:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE DOMAIN d AS text COLLATE "C";
+    CREATE TABLE users (x d COLLATE "default");
+
+ColumnAndIndexWithCollationQualifiedByDefaultSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a text COLLATE "C");
+  desired: |
+    CREATE TABLE t (a text COLLATE pg_catalog."C", b text COLLATE pg_catalog."POSIX");
+    CREATE INDEX t_a ON t (a COLLATE "POSIX");
+  up: |
+    ALTER TABLE public.t ADD COLUMN b text COLLATE pg_catalog."POSIX";
+    CREATE INDEX t_a ON public.t (a COLLATE "POSIX");
+  down: |
+    DROP INDEX public.t_a;
+    ALTER TABLE public.t DROP COLUMN b;
+
+ColumnCollationOmittedInDesiredIsKept:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (name text COLLATE "C");
+  desired: |
+    CREATE TABLE users (name text);
+  up: ""
+  down: ""
 CreateTableWithCurrentTimestamp:
   desired: |
     CREATE TABLE timestamps (
@@ -943,9 +1232,114 @@ TypedLiteralsInCheckWithCast:
     ALTER TABLE "public"."events" ADD COLUMN "event_time" time CHECK (event_time >= '09:00:00');
     ALTER TABLE "public"."events" ADD COLUMN "event_end_date" date CHECK (event_end_date <= '2030-12-31');
   down: |
+    ALTER TABLE "public"."events" DROP CONSTRAINT "events_event_date_check";
+    ALTER TABLE "public"."events" DROP CONSTRAINT "events_event_time_check";
+    ALTER TABLE "public"."events" DROP CONSTRAINT "events_event_end_date_check";
     ALTER TABLE "public"."events" DROP COLUMN "event_end_date";
     ALTER TABLE "public"."events" DROP COLUMN "event_time";
     ALTER TABLE "public"."events" DROP COLUMN "event_date";
+NumericBoolTypedLiterals:
+  current: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY,
+      ratio numeric DEFAULT numeric '1.5',
+      count_i int DEFAULT int '1',
+      big_count bigint DEFAULT bigint '2',
+      active boolean DEFAULT boolean 'true'
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN ratio numeric DEFAULT 1.5;
+    ALTER TABLE public.events ADD COLUMN count_i integer DEFAULT 1;
+    ALTER TABLE public.events ADD COLUMN big_count bigint DEFAULT 2;
+    ALTER TABLE public.events ADD COLUMN active boolean DEFAULT true;
+  down: |
+    ALTER TABLE public.events DROP COLUMN active;
+    ALTER TABLE public.events DROP COLUMN big_count;
+    ALTER TABLE public.events DROP COLUMN count_i;
+    ALTER TABLE public.events DROP COLUMN ratio;
+  legacy_ignore_quotes: false
+NumericBoolTypedLiteralsIdempotency:
+  desired: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY,
+      ratio numeric DEFAULT numeric '1.5',
+      amount decimal DEFAULT decimal '2.5',
+      score real DEFAULT real '3.5',
+      count_i int DEFAULT int '1',
+      big_count bigint DEFAULT bigint '2',
+      small_count smallint DEFAULT smallint '3',
+      dbl double precision DEFAULT double precision '4.5',
+      active boolean DEFAULT boolean 'true',
+      inactive boolean DEFAULT boolean 'f'
+    );
+  legacy_ignore_quotes: false
+JsonUuidTypedLiterals:
+  current: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY,
+      payload json DEFAULT json '{}',
+      payload_b jsonb DEFAULT jsonb '{}',
+      token uuid DEFAULT uuid '00000000-0000-0000-0000-000000000000'
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN payload json DEFAULT '{}';
+    ALTER TABLE public.events ADD COLUMN payload_b jsonb DEFAULT '{}';
+    ALTER TABLE public.events ADD COLUMN token uuid DEFAULT '00000000-0000-0000-0000-000000000000';
+  down: |
+    ALTER TABLE public.events DROP COLUMN token;
+    ALTER TABLE public.events DROP COLUMN payload_b;
+    ALTER TABLE public.events DROP COLUMN payload;
+  legacy_ignore_quotes: false
+JsonUuidTypedLiteralsIdempotency:
+  desired: |
+    CREATE TABLE events (
+      id serial PRIMARY KEY,
+      payload json DEFAULT json '{}',
+      payload_b jsonb DEFAULT jsonb '{}',
+      token uuid DEFAULT uuid '00000000-0000-0000-0000-000000000000'
+    );
+  legacy_ignore_quotes: false
+HexBitTypedLiterals:
+  current: |
+    CREATE TABLE flags (
+      id serial PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE flags (
+      id serial PRIMARY KEY,
+      mask bit(8) DEFAULT x'1F',
+      nibble bit(4) DEFAULT x'A'
+    );
+  up: |
+    ALTER TABLE public.flags ADD COLUMN mask bit(8) DEFAULT b'00011111';
+    ALTER TABLE public.flags ADD COLUMN nibble bit(4) DEFAULT b'1010';
+  down: |
+    ALTER TABLE public.flags DROP COLUMN nibble;
+    ALTER TABLE public.flags DROP COLUMN mask;
+  legacy_ignore_quotes: false
+HexBitTypedLiteralsIdempotency:
+  desired: |
+    CREATE TABLE flags (
+      id serial PRIMARY KEY,
+      mask bit(8) DEFAULT x'1F',
+      nibble bit(4) DEFAULT x'A'
+    );
+  legacy_ignore_quotes: false
+MultiBitLiteralDefaultIsIdempotent:
+  desired: |
+    CREATE TABLE flags (
+      id serial PRIMARY KEY,
+      mask bit(8) DEFAULT b'00011111'
+    );
+  legacy_ignore_quotes: false
 CheckWithTimeColumnBareLiteralIsIdempotent:
   desired: |
     CREATE TABLE samples (
@@ -1128,4 +1522,380 @@ SerialToSmallserial:
     ALTER TABLE public.users ALTER COLUMN id TYPE integer;
     ALTER SEQUENCE public.users_id_seq AS integer;
 
+CreateTableWithAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+
+AddColumnWithAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN created_at timestamp NOT NULL DEFAULT (now() at time zone 'utc');
+  down: |
+    ALTER TABLE public.events DROP COLUMN created_at;
+
+AddAtTimeZoneDefaultToColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+  up: |
+    ALTER TABLE public.events ALTER COLUMN created_at SET DEFAULT (now() at time zone 'utc');
+  down: |
+    ALTER TABLE public.events ALTER COLUMN created_at DROP DEFAULT;
+
+ChangeAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Tokyo')
+    );
+  up: |
+    ALTER TABLE public.events ALTER COLUMN created_at SET DEFAULT (now() at time zone 'Asia/Tokyo');
+  down: |
+    ALTER TABLE public.events ALTER COLUMN created_at SET DEFAULT (now() at time zone 'utc');
+
+AddColumnWithCastedAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at_text text NOT NULL DEFAULT ((now() AT TIME ZONE 'utc')::text)
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN created_at_text text NOT NULL DEFAULT (now() at time zone 'utc')::text;
+  down: |
+    ALTER TABLE public.events DROP COLUMN created_at_text;
+
+CreateTableWithBareAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT now() AT TIME ZONE 'utc'
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN created_at timestamp NOT NULL DEFAULT (now() at time zone 'utc');
+  down: |
+    ALTER TABLE public.events DROP COLUMN created_at;
+
+CreateTableWithBareCurrentTimestampAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP AT TIME ZONE 'utc'
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN created_at timestamp NOT NULL DEFAULT (current_timestamp at time zone 'utc');
+  down: |
+    ALTER TABLE public.events DROP COLUMN created_at;
+
+BareAtTimeZoneDefaultEquivalentToParenthesized:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT now() AT TIME ZONE 'utc'
+    );
+  up: ""
+  down: ""
+
+# The trailing cast binds to the zone literal (not the whole expression) and is then
+# normalized away, so "'utc'::text" yields "(now() AT TIME ZONE 'utc')".
+CreateTableWithBareCastedAtTimeZoneDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT now() AT TIME ZONE 'utc'::text
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN created_at timestamp NOT NULL DEFAULT (now() at time zone 'utc');
+  down: |
+    ALTER TABLE public.events DROP COLUMN created_at;
+
+# PostgreSQL <14 renders "AT TIME ZONE" via pg_get_expr as the underlying
+# timezone(zone, ts) function call; both forms must be treated as equivalent.
+AtTimeZoneDefaultEquivalentToTimezoneFunction:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT timezone('utc', now())
+    );
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+    );
+  up: ""
+  down: ""
+
+NumericTypedLiteralInCheck:
+  desired: |
+    CREATE TABLE x (
+      a numeric CONSTRAINT c1 CHECK (a = numeric '1'),
+      b numeric CONSTRAINT c2 CHECK (b = numeric '1.5')
+    );
+  legacy_ignore_quotes: false
+NumericTypedLiteralInPartialIndex:
+  desired: |
+    CREATE TABLE x (
+      a numeric
+    );
+    CREATE INDEX idx_x_a ON x (a) WHERE (a = numeric '1');
+  legacy_ignore_quotes: false
+NumericTypedLiteralInArrayDefault:
+  desired: |
+    CREATE TABLE x (
+      a numeric[] DEFAULT ARRAY[numeric '1']
+    );
+  legacy_ignore_quotes: false
+UuidJsonTypedLiteralInCheck:
+  desired: |
+    CREATE TABLE x (
+      u uuid CONSTRAINT cu CHECK (u = uuid '00000000-0000-0000-0000-000000000000'),
+      j jsonb CONSTRAINT cj CHECK (j = jsonb '{}')
+    );
+  legacy_ignore_quotes: false
+MoneyTypedLiteralDefault:
+  current: |
+    CREATE TABLE m (
+      id integer
+    );
+  desired: |
+    CREATE TABLE m (
+      id integer,
+      price money DEFAULT money '1.00'
+    );
+  up: |
+    ALTER TABLE public.m ADD COLUMN price money DEFAULT '1.00'::money;
+  down: |
+    ALTER TABLE public.m DROP COLUMN price;
+  legacy_ignore_quotes: false
+MoneyCastDefaultIsIdempotent:
+  desired: |
+    CREATE TABLE m (
+      id integer,
+      price money DEFAULT '1.00'::money
+    );
+  legacy_ignore_quotes: false
+MoneyDefaultRoundsToCents:
+  desired: |
+    CREATE TABLE m (
+      id integer,
+      price money DEFAULT money '1.999'
+    );
+  legacy_ignore_quotes: false
+IntervalFractionalFieldQualifierTruncates:
+  desired: |
+    CREATE TABLE m (
+      id integer,
+      y interval DEFAULT interval '1.5' year,
+      h interval DEFAULT interval '1.5' hour
+    );
+  legacy_ignore_quotes: false
+IntervalFieldQualifierDefault:
+  current: |
+    CREATE TABLE m (
+      id integer
+    );
+  desired: |
+    CREATE TABLE m (
+      id integer,
+      ttl_year interval DEFAULT interval '1' year,
+      ttl_day interval DEFAULT interval '1' day,
+      ttl_min interval DEFAULT interval '90' minute
+    );
+  up: |
+    ALTER TABLE public.m ADD COLUMN ttl_year interval DEFAULT '1 year'::interval;
+    ALTER TABLE public.m ADD COLUMN ttl_day interval DEFAULT '1 day'::interval;
+    ALTER TABLE public.m ADD COLUMN ttl_min interval DEFAULT '01:30:00'::interval;
+  down: |
+    ALTER TABLE public.m DROP COLUMN ttl_min;
+    ALTER TABLE public.m DROP COLUMN ttl_day;
+    ALTER TABLE public.m DROP COLUMN ttl_year;
+  legacy_ignore_quotes: false
+
 # Function returning TABLE
+
+IndexRestatingCollationOfColumnDomain:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE DOMAIN d AS text COLLATE "C";
+    CREATE TABLE t (a d);
+    CREATE INDEX t_a ON t (a COLLATE "C");
+
+ColumnRestatingQualifiedCollationOfItsDomain:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE DOMAIN d AS text COLLATE pg_catalog."POSIX";
+    CREATE TABLE t (a d COLLATE "POSIX");
+
+ChangeColumnFromCollatedDomainToVarcharTakesDefaultCollation:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE DOMAIN d AS text COLLATE "C";
+    CREATE TABLE t (a d);
+  desired: |
+    CREATE DOMAIN d AS text COLLATE "C";
+    CREATE TABLE t (a varchar(20));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE varchar(20);
+  down: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE d;
+
+ChangeDefaultCastOfNegativeNumber:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (label text DEFAULT (-1)::text);
+  desired: |
+    CREATE TABLE t (label text DEFAULT (-2)::text);
+  up: |
+    ALTER TABLE public.t ALTER COLUMN label SET DEFAULT (-2)::text;
+  down: |
+    ALTER TABLE public.t ALTER COLUMN label SET DEFAULT (-1)::text;
+
+AddColumnWithUnquotedCollationInLegacyMode:
+  current: |
+    CREATE TABLE t (id integer);
+  desired: |
+    CREATE TABLE t (id integer, name text COLLATE UCS_BASIC);
+  up: |
+    ALTER TABLE "public"."t" ADD COLUMN "name" text COLLATE UCS_BASIC;
+  down: |
+    ALTER TABLE "public"."t" DROP COLUMN "name";
+
+ChangeColumnTypeKeepsUnquotedCollationInLegacyMode:
+  current: |
+    CREATE TABLE t (a text COLLATE "C");
+  desired: |
+    CREATE TABLE t (a varchar(20) COLLATE C);
+  up: |
+    ALTER TABLE "public"."t" ALTER COLUMN "a" TYPE varchar(20) COLLATE "C";
+  down: |
+    ALTER TABLE "public"."t" ALTER COLUMN "a" TYPE text COLLATE "C";
+
+UnquotedColumnCollationIsNotManagedInLegacyMode:
+  current: |
+    CREATE TABLE t (a text, b varchar(5) COLLATE "C");
+  desired: |
+    CREATE TABLE t (a text COLLATE C, b varchar(10) COLLATE UCS_BASIC);
+  up: |
+    ALTER TABLE "public"."t" ALTER COLUMN "b" TYPE varchar(10) COLLATE "C";
+  down: |
+    ALTER TABLE "public"."t" ALTER COLUMN "b" TYPE varchar(5) COLLATE "C";
+
+ColumnOfTypeNameRestatingItsCollation:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (n name COLLATE "C");
+
+ChangeCollatedColumnToQuotedChar:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a text COLLATE "C");
+  desired: |
+    CREATE TABLE t (a "char");
+  up: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE "char";
+  down: |
+    ALTER TABLE public.t ALTER COLUMN a TYPE text COLLATE "C";
+
+ChangeBitColumnLength:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (b bit(4));
+  desired: |
+    CREATE TABLE t (b bit(8));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN b TYPE bit(8);
+  down: |
+    ALTER TABLE public.t ALTER COLUMN b TYPE bit(4);
+
+ColumnsOfCharacterAndBitWithoutLength:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (c character, d char, b bit);
+
+# FIXME: the parser does not read bpchar as a column type
+# ColumnOfBpcharWithoutLength:
+#   legacy_ignore_quotes: false
+#   desired: |
+#     CREATE TABLE t (p bpchar);
+
+ChangeBitVaryingColumnLength:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (v varbit, w bit varying(4));
+  desired: |
+    CREATE TABLE t (v varbit(3), w bit varying(8));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN v TYPE varbit(3);
+    ALTER TABLE public.t ALTER COLUMN w TYPE bit varying(8);
+  down: |
+    ALTER TABLE public.t ALTER COLUMN v TYPE varbit;
+    ALTER TABLE public.t ALTER COLUMN w TYPE bit varying(4);
+
+AddBitColumnWithDefaultOfBitLiterals:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id integer);
+  desired: |
+    CREATE TABLE t (id integer, c bit(4) DEFAULT (B'0101' | B'0011'));
+  up: |
+    ALTER TABLE public.t ADD COLUMN c bit(4) DEFAULT B'0101' | B'0011';
+  down: |
+    ALTER TABLE public.t DROP COLUMN c;
+
+ColumnOfNcharWithoutLength:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (f nchar);

@@ -1,5 +1,21 @@
 # yaml-language-server: $schema=../../testutil/testcase.schema.json
 
+CreateTableWithExtensionColumn:
+  # EXTENSION is not a MySQL keyword, so it is valid as a column name.
+  desired: |
+    CREATE TABLE t (
+      extension text
+    );
+  legacy_ignore_quotes: false
+
+CreateTableWithStatementColumn:
+  # STATEMENT is not a MySQL keyword, so it is valid as a column name.
+  desired: |
+    CREATE TABLE t (
+      statement text
+    );
+  legacy_ignore_quotes: false
+
 CreateTable:
   desired: |
     CREATE TABLE users (
@@ -841,6 +857,114 @@ CreateTableWithFunctionalIndex:
     );
   down: |
     DROP TABLE `app_badge_tag`;
+AddFunctionalIndexIf:
+  # Regression: the ALTER path must wrap functional key parts in their own
+  # parentheses, just like the CREATE TABLE path does. Without the wrap,
+  # `ALTER TABLE ... ADD UNIQUE KEY (col, if(...))` is rejected by MySQL with
+  # error 1064 because a bare function expression is not a valid key part.
+  flavor: mysql  # TiDB blocks `if`/`case` in expression indexes without allow-expression-index; MariaDB has no functional indexes
+  min_version: '8.0'
+  current: |
+    CREATE TABLE `t1` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `group_id` bigint unsigned NOT NULL,
+    `name` varchar(60) NOT NULL DEFAULT '',
+    `deleted` tinyint NOT NULL DEFAULT '0',
+    PRIMARY KEY (`id`)
+    );
+  desired: |
+    CREATE TABLE `t1` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `group_id` bigint unsigned NOT NULL,
+    `name` varchar(60) NOT NULL DEFAULT '',
+    `deleted` tinyint NOT NULL DEFAULT '0',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uniq_active` (`group_id`,(if((`deleted` = 0),`name`,NULL)))
+    );
+  up: |
+    ALTER TABLE `t1` ADD UNIQUE KEY `uniq_active` (`group_id`, (if((deleted = 0), name, null)));
+  down: |
+    ALTER TABLE `t1` DROP INDEX `uniq_active`;
+AddFunctionalIndexCase:
+  # Same regression as AddFunctionalIndexIf, covering the CASE expression form.
+  flavor: "!mariadb"  # MariaDB has no functional indexes; TiDB allows CASE in expression indexes
+  min_version: '8.0'
+  current: |
+    CREATE TABLE `t1` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `group_id` bigint unsigned NOT NULL,
+    `name` varchar(60) NOT NULL DEFAULT '',
+    `deleted` tinyint NOT NULL DEFAULT '0',
+    PRIMARY KEY (`id`)
+    );
+  desired: |
+    CREATE TABLE `t1` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `group_id` bigint unsigned NOT NULL,
+    `name` varchar(60) NOT NULL DEFAULT '',
+    `deleted` tinyint NOT NULL DEFAULT '0',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uniq_active` (`group_id`,((case when (`deleted` = 0) then `name` else NULL end)))
+    );
+  up: |
+    ALTER TABLE `t1` ADD UNIQUE KEY `uniq_active` (`group_id`, (case when (deleted = 0) then name else null end));
+  down: |
+    ALTER TABLE `t1` DROP INDEX `uniq_active`;
+CreateTableWithMultiValuedIndex:
+  flavor: "!mariadb"  # MariaDB has no functional indexes; TiDB supports multi-valued indexes
+  min_version: '8.0.17'
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t1 (
+      a json NOT NULL,
+      KEY idx ((CAST(json_extract(a, '$') AS unsigned ARRAY)))
+    );
+AddMultiValuedIndex:
+  flavor: "!mariadb"  # MariaDB has no functional indexes; TiDB supports multi-valued indexes
+  min_version: '8.0.17'
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t1 (
+      a json NOT NULL
+    );
+  desired: |
+    CREATE TABLE t1 (
+      a json NOT NULL,
+      KEY idx ((CAST(json_extract(a, '$') AS unsigned ARRAY)))
+    );
+  up: |
+    ALTER TABLE t1 ADD KEY idx ((cast(json_extract(a, '$') as unsigned array)));
+  down: |
+    ALTER TABLE `t1` DROP INDEX `idx`;
+ChangeIndexFromPlainCastToArrayCast:
+  flavor: "!mariadb"  # MariaDB has no functional indexes; TiDB supports multi-valued indexes
+  min_version: '8.0.17'
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t1 (
+      a json NOT NULL,
+      KEY idx ((CAST(json_extract(a, '$') AS unsigned)))
+    );
+  desired: |
+    CREATE TABLE t1 (
+      a json NOT NULL,
+      KEY idx ((CAST(json_extract(a, '$') AS unsigned ARRAY)))
+    );
+  up: |
+    ALTER TABLE t1 DROP INDEX idx;
+    ALTER TABLE t1 ADD KEY idx ((cast(json_extract(a, '$') as unsigned array)));
+  down: |
+    ALTER TABLE t1 DROP INDEX idx;
+    ALTER TABLE t1 ADD KEY idx ((cast(json_extract(a, '$') as unsigned)));
+CreateTableWithMultiValuedIndexCharType:
+  flavor: "!mariadb"  # MariaDB has no functional indexes; TiDB supports multi-valued indexes
+  min_version: '8.0.17'
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t1 (
+      a json NOT NULL,
+      KEY idx ((CAST(json_extract(a, '$') AS char(10) ARRAY)))
+    );
 AlterColumnSetDefault:
   current: |
     CREATE TABLE users (
@@ -1300,3 +1424,92 @@ AddShardRowIdBits:
   down: |
     ALTER TABLE t SHARD_ROW_ID_BITS = 0;
     ALTER TABLE t PRE_SPLIT_REGIONS = 0;
+CommentsAndDefaultsWithBackslashesAndQuotes:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      path varchar(20) NOT NULL DEFAULT 'C:\\tmp' COMMENT 'it''s a\\b',
+      name varchar(20) NOT NULL,
+      PRIMARY KEY (id),
+      KEY index_name (name) COMMENT 'it''s a\\b'
+    );
+ChangeDefaultAndCommentWithBackslashes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      path varchar(20) NOT NULL DEFAULT 'a' COMMENT 'a',
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      path varchar(20) NOT NULL DEFAULT 'C:\\tmp' COMMENT 'a\\b',
+      PRIMARY KEY (id)
+    );
+  up: |
+    ALTER TABLE users CHANGE COLUMN `path` path varchar(20) NOT NULL DEFAULT 'C:\\tmp' COMMENT 'a\\b';
+  down: |
+    ALTER TABLE users CHANGE COLUMN `path` path varchar(20) NOT NULL DEFAULT 'a' COMMENT 'a';
+AddIndexWithCommentWithQuoteAndBackslash:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name varchar(20) NOT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name varchar(20) NOT NULL,
+      PRIMARY KEY (id),
+      KEY index_name (name) COMMENT 'it''s a\\b'
+    );
+  up: |
+    ALTER TABLE users ADD KEY index_name (name) COMMENT 'it''s a\\b';
+  down: |
+    ALTER TABLE `users` DROP INDEX `index_name`;
+AddIndexWithUsingAndComment:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name varchar(20) NOT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name varchar(20) NOT NULL,
+      PRIMARY KEY (id),
+      KEY index_name (name) USING BTREE COMMENT 'by name'
+    );
+AddEnumColumnWithQuoteAndBackslash:
+  # TiDB writes a backslash of an enum value unescaped in SHOW CREATE TABLE
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      e enum('it''s', 'a\\b'),
+      PRIMARY KEY (id)
+    );
+TableCommentWithQuoteAndBackslash:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      PRIMARY KEY (id)
+    ) COMMENT='it''s a\\b';

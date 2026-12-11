@@ -26,7 +26,7 @@ BooleanValue:
   up: |
   down: |
 AddColumnWithDefaultExpression:
-  flavor: mysql
+  flavor: "!tidb"
   current: |
     CREATE TABLE users (id BIGINT PRIMARY KEY);
   desired: |
@@ -40,7 +40,6 @@ AddColumnWithDefaultExpression:
     ALTER TABLE `users` DROP COLUMN `friend_ids`;
   min_version: '8.0'
 AddDefaultExpression:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE users (
       id BIGINT PRIMARY KEY,
@@ -57,7 +56,6 @@ AddDefaultExpression:
     ALTER TABLE `users` CHANGE COLUMN `friend_ids` `friend_ids` json;
   min_version: '8.0'
 RemoveDefaultExpression:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE users (
       id BIGINT PRIMARY KEY,
@@ -82,6 +80,155 @@ JsonColumnWithCharsetCastDefault:
       PRIMARY KEY (id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
   min_version: '8.0.13'
+TextColumnWithParenthesizedStringDefault:
+  # MySQL rejects a bare literal DEFAULT on TEXT/BLOB/JSON/GEOMETRY columns
+  # (error 1101) and only accepts it via the parenthesized "expression default"
+  # form, even for a plain string literal. DEFAULT ('foo') must survive as-is
+  # instead of being flattened to the unsupported DEFAULT 'foo'.
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE hello_text (
+      id int NOT NULL AUTO_INCREMENT,
+      note text NOT NULL DEFAULT ('foo'),
+      PRIMARY KEY (id)
+    );
+  min_version: '8.0.13'
+AddColumnWithParenthesizedStringDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE hello_text (
+      id int NOT NULL
+    );
+  desired: |
+    CREATE TABLE hello_text (
+      id int NOT NULL,
+      note text NOT NULL DEFAULT ('foo')
+    );
+  up: |
+    ALTER TABLE hello_text ADD COLUMN note text NOT NULL DEFAULT('foo') AFTER id;
+  down: |
+    ALTER TABLE hello_text DROP COLUMN `note`;
+  min_version: '8.0.13'
+ChangeColumnWithParenthesizedStringDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE hello_text (
+      id int NOT NULL AUTO_INCREMENT,
+      note text NOT NULL DEFAULT ('foo'),
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE hello_text (
+      id int NOT NULL AUTO_INCREMENT,
+      note text NOT NULL DEFAULT ('bar'),
+      PRIMARY KEY (id)
+    );
+  up: |
+    ALTER TABLE hello_text CHANGE COLUMN `note` note text NOT NULL DEFAULT('bar');
+  down: |
+    ALTER TABLE hello_text CHANGE COLUMN `note` note text NOT NULL DEFAULT('foo');
+  min_version: '8.0.13'
+AddColumnWithParenthesizedIntDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE hello_default (
+      id int NOT NULL
+    );
+  desired: |
+    CREATE TABLE hello_default (
+      id int NOT NULL,
+      score int DEFAULT (5)
+    );
+  min_version: '8.0.13'
+AddColumnWithParenthesizedCurrentTimestampDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE hello_default (
+      id int NOT NULL
+    );
+  desired: |
+    CREATE TABLE hello_default (
+      id int NOT NULL,
+      created_at datetime DEFAULT (CURRENT_TIMESTAMP)
+    );
+  min_version: '8.0.13'
+AddColumnWithParenthesizedBooleanDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE hello_default (
+      id int NOT NULL
+    );
+  desired: |
+    CREATE TABLE hello_default (
+      id int NOT NULL,
+      enabled tinyint(1) DEFAULT (true)
+    );
+  min_version: '8.0.13'
+TextColumnWithCastAsCharDefault:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text NOT NULL DEFAULT (CAST('foo' AS CHAR))
+    );
+  min_version: '8.0.13'
+ChangeColumnCastAsCharDefaultCharset:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text NOT NULL DEFAULT (CAST('foo' AS CHAR CHARSET latin1))
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text NOT NULL DEFAULT (CAST('foo' AS CHAR CHARSET ascii))
+    );
+  up: |
+    ALTER TABLE users CHANGE COLUMN `name` name text NOT NULL DEFAULT(cast('foo' as char character set ascii));
+  down: |
+    ALTER TABLE users CHANGE COLUMN `name` name text NOT NULL DEFAULT(cast('foo' as char character set latin1));
+  min_version: '8.0.13'
+ChangeColumnCastAsCharDefaultFromImplicitCharset:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text NOT NULL DEFAULT (CAST('foo' AS CHAR))
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text NOT NULL DEFAULT (CAST('foo' AS CHAR CHARSET latin1))
+    );
+  up: |
+    ALTER TABLE users CHANGE COLUMN `name` name text NOT NULL DEFAULT(cast('foo' as char character set latin1));
+  down: |
+    ALTER TABLE users CHANGE COLUMN `name` name text NOT NULL DEFAULT(cast('foo' as char));
+  min_version: '8.0.13'
+TextColumnWithNestedCastAsCharDefault:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name text DEFAULT (CONCAT(CAST('a' AS CHAR), 'b'))
+    );
+  min_version: '8.0.13'
+BlobColumnWithCastAsBinaryDefault:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      data blob DEFAULT (CAST('foo' AS BINARY))
+    );
+  min_version: '8.0.13'
+ColumnWithCharsetKeyword:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name varchar(20) CHARSET ascii NOT NULL
+    );
 CollateOnColumn:
   flavor: "!mariadb"
   desired: |
@@ -94,6 +241,14 @@ CollateOnColumn:
     select u.id as id,
            (u.name collate `utf8mb4_unicode_ci`) as name
     from mysqldef_test.users as u;
+ColumnCollateAfterOtherConstraints:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id int NOT NULL,
+      name varchar(20) NOT NULL COLLATE utf8mb4_unicode_ci,
+      code varchar(3) DEFAULT '' COLLATE utf8mb4_unicode_ci
+    );
 AutoIncrementNotNull:
   desired: |
     CREATE TABLE users1 (
@@ -441,7 +596,6 @@ TypedLiteralsChangeDefault:
     ALTER TABLE `events` CHANGE COLUMN `event_time` `event_time` time DEFAULT '12:00:00';
     ALTER TABLE `events` CHANGE COLUMN `event_timestamp` `event_timestamp` timestamp DEFAULT '2024-01-01 12:00:00';
 TypedLiteralsInCheck:
-  flavor: "!mariadb"
   min_version: '8.0'
   current: |
     CREATE TABLE events (
@@ -461,7 +615,7 @@ TypedLiteralsInCheck:
     ALTER TABLE `events` ADD COLUMN `event_end_date` date AFTER `event_date`;
     ALTER TABLE `events` ADD CONSTRAINT `chk_date_range` CHECK (event_date >= date '2020-01-01' and event_end_date <= date '2030-12-31');
   down: |
-    ALTER TABLE `events` DROP CHECK `chk_date_range`;
+    ALTER TABLE `events` DROP CONSTRAINT `chk_date_range`;
     ALTER TABLE `events` DROP COLUMN `event_end_date`;
     ALTER TABLE `events` DROP COLUMN `event_date`;
 YearWithLength:
@@ -508,3 +662,63 @@ UUIDBinary:
       id BINARY(16) NOT NULL DEFAULT (UNHEX(REPLACE(UUID(), '-', ''))),
       PRIMARY KEY (id)
     );
+
+# MariaDB does not store JSON natively: `CREATE TABLE t (j JSON)` is rewritten
+# internally as `j longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+# CHECK (json_valid(j))`, and SHOW CREATE TABLE returns that verbatim. Without
+# normalization, the comparer sees `json` (desired) vs `longtext + utf8mb4_bin +
+# json_valid CHECK` (current) and emits a spurious `CHANGE COLUMN ... json` per
+# JSON column on every diff. These tests assert idempotency on both flavors —
+# trivial on MySQL (native json round-trips), exercising the normalization on
+# MariaDB.
+JsonColumnIdempotency:
+  current: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      metadata json DEFAULT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      metadata json DEFAULT NULL,
+      PRIMARY KEY (id)
+    );
+
+JsonColumnNotNullIdempotency:
+  current: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      payload json NOT NULL,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      payload json NOT NULL,
+      PRIMARY KEY (id)
+    );
+
+JsonColumnWithCommentIdempotency:
+  current: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      details json DEFAULT NULL COMMENT 'metadata blob',
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE t (
+      id int(11) NOT NULL,
+      details json DEFAULT NULL COMMENT 'metadata blob',
+      PRIMARY KEY (id)
+    );
+AddColumnWithDefaultOfControlCharacters:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id int);
+  desired: |
+    CREATE TABLE t (id int, s varchar(10) DEFAULT 'a\nb\tc\\d' COMMENT 'x\ny');
+  up: |
+    ALTER TABLE t ADD COLUMN s varchar(10) DEFAULT 'a\nb\tc\\d' COMMENT 'x\ny' AFTER id;
+  down: |
+    ALTER TABLE t DROP COLUMN `s`;

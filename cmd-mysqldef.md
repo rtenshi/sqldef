@@ -21,10 +21,13 @@ Application Options:
       --enable-cleartext-plugin     Enable/disable the clear text authentication plugin
       --file=FILENAME               Read desired SQL from the file, rather than stdin (default: -)
       --dry-run                     Don't run DDLs but just show them
+      --check                       Like --dry-run, but exit with code 2 when DDL would be applied (useful as a CI gate to detect schema drift)
       --apply                       Apply DDLs to the database (default, but will require this flag in future versions)
       --export                      Just dump the current schema to stdout
       --enable-drop                 Enable destructive changes such as DROP for TABLE, SCHEMA, ROLE, USER, FUNCTION, PROCEDURE, TRIGGER, VIEW, INDEX, SEQUENCE, TYPE
       --skip-view                   Skip managing views (temporary feature, to be removed later)
+      --bulk-alter                  Bundle multiple ALTER TABLE actions on the same table into a single statement
+      --disable-ddl-transaction     Execute DDL statements outside a transaction block
       --before-apply=SQL            Execute the given string before applying the regular DDLs
       --config=PATH                 YAML configuration file (can be specified multiple times)
       --config-inline=YAML          YAML configuration as inline string (can be specified multiple times)
@@ -110,7 +113,12 @@ $ mysqldef -uroot test --apply --config-inline="skip_tables: temp_.*" < schema.s
 
 # Multiple configs (later values override earlier ones)
 $ mysqldef -uroot test --apply --config=config.yml --config-inline="algorithm: INSTANT" < schema.sql
+
+# Execute DDLs outside a transaction block
+$ mysqldef -uroot test --apply --disable-ddl-transaction < schema.sql
 ```
+
+Use `--disable-ddl-transaction` to execute each DDL statement independently instead of wrapping them all in a single transaction. This flag is equivalent to `--config-inline "disable_ddl_transaction: true"`.
 
 ## Offline Mode (File-to-File Comparison)
 
@@ -426,9 +434,11 @@ $ mysqldef -uroot dbname --apply \
 | `target_tables` | string | Regular expression patterns (one per line) to specify which tables to manage. Only tables matching these patterns will be processed. |
 | `skip_tables` | string | Regular expression patterns (one per line) to specify which tables to skip. Tables matching these patterns will be ignored. |
 | `skip_views` | string | Regular expression patterns (one per line) to specify which views to skip. |
-| `algorithm` | string | Algorithm to use for ALTER TABLE operations (e.g., INPLACE, INSTANT, COPY). Controls how MySQL performs the schema change. |
-| `lock` | string | Lock level to use for ALTER TABLE operations (e.g., NONE, SHARED, EXCLUSIVE). Controls concurrent access during schema changes. |
+| `algorithm` | string | Algorithm to use for ALTER TABLE operations (e.g., INPLACE, INSTANT, COPY). Controls how MySQL performs the schema change. Not added to `ADD PARTITION` / `DROP PARTITION`, which MySQL accepts only on their own. |
+| `lock` | string | Lock level to use for ALTER TABLE operations (e.g., NONE, SHARED, EXCLUSIVE). Controls concurrent access during schema changes. Not added to `ADD PARTITION` / `DROP PARTITION`, which MySQL accepts only on their own. |
 | `dump_concurrency` | integer | Number of parallel connections to use when exporting the schema. Improves performance for large schemas. Default is 1. |
+| `bulk_alter` | boolean | When true, the column and constraint changes on the same table (adds, drops, type changes, and cleanup drops of columns, checks, indexes, and foreign keys) are bundled into a single `ALTER TABLE t a1, a2, ...` statement (acquires one DDL lock per migration per table instead of one per action). Index and foreign-key creation, table renames, and `ADD PARTITION` / `DROP PARTITION` remain separate statements. When `enable_drop` is false, a destructive action is not bundled and is skipped as its own statement, so the bundled statement still applies the rest. Equivalent to `--bulk-alter`. Default is false. **TiDB caveat:** TiDB validates the entire `ALTER TABLE` against the pre-execution schema, so a bundled `ADD COLUMN ... AFTER <col-added-in-the-same-statement>` is rejected (see [TiDB ALTER TABLE docs](https://docs.pingcap.com/tidb/stable/sql-statement-alter-table/)). Avoid `bulk_alter` on TiDB if your schema causes column adds with `AFTER` to reference newly-added columns. |
+| `disable_ddl_transaction` | boolean | When true, all DDL statements are executed outside of transactions. Equivalent to `--disable-ddl-transaction` flag. Default is false. |
 | `legacy_ignore_quotes` | boolean | Controls identifier quoting behavior. When `true` (default), all identifiers are quoted in output. When `false`, identifiers preserve their original quoting from the source SQL. Default is `true` but will change to `false` in the next major version. |
 
 ## MariaDB Compatibility

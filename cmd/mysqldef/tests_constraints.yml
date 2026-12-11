@@ -11,6 +11,47 @@ ConstraintCheck:
       CONSTRAINT `books_type_chk` CHECK (`type` IN ('manga', 'novel'))
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
   min_version: '8.0'
+TrimFunctionCheckConstraints:
+  current: |
+    CREATE TABLE `test` (
+      `t1` varchar(255) NOT NULL,
+      `t2` varchar(255) NOT NULL,
+      `t3` varchar(255) NOT NULL,
+      `t4` varchar(255) NOT NULL,
+      `t5` varchar(255) NOT NULL,
+      `t6` varchar(255) NOT NULL
+    ) ENGINE=InnoDB;
+  desired: |
+    CREATE TABLE `test` (
+      `t1` varchar(255) NOT NULL,
+      `t2` varchar(255) NOT NULL,
+      `t3` varchar(255) NOT NULL,
+      `t4` varchar(255) NOT NULL,
+      `t5` varchar(255) NOT NULL,
+      `t6` varchar(255) NOT NULL,
+      CONSTRAINT `test_t1_check` CHECK (trim(`t1`) <> ''),
+      CONSTRAINT `test_t2_check` CHECK (ltrim(`t2`) <> ''),
+      CONSTRAINT `test_t3_check` CHECK (rtrim(`t3`) <> ''),
+      CONSTRAINT `test_t4_check` CHECK (trim(both 'xy' from `t4`) <> ''),
+      CONSTRAINT `test_t5_check` CHECK (trim(leading 'xy' from `t5`) <> ''),
+      CONSTRAINT `test_t6_check` CHECK (trim(trailing 'xy' from `t6`) <> '')
+    ) ENGINE=InnoDB;
+  up: |
+    ALTER TABLE `test` ADD CONSTRAINT `test_t1_check` CHECK (trim(t1) != '');
+    ALTER TABLE `test` ADD CONSTRAINT `test_t2_check` CHECK (ltrim(t2) != '');
+    ALTER TABLE `test` ADD CONSTRAINT `test_t3_check` CHECK (rtrim(t3) != '');
+    ALTER TABLE `test` ADD CONSTRAINT `test_t4_check` CHECK (trim(both 'xy' from t4) != '');
+    ALTER TABLE `test` ADD CONSTRAINT `test_t5_check` CHECK (trim(leading 'xy' from t5) != '');
+    ALTER TABLE `test` ADD CONSTRAINT `test_t6_check` CHECK (trim(trailing 'xy' from t6) != '');
+  down: |
+    ALTER TABLE `test` DROP CONSTRAINT `test_t1_check`;
+    ALTER TABLE `test` DROP CONSTRAINT `test_t2_check`;
+    ALTER TABLE `test` DROP CONSTRAINT `test_t3_check`;
+    ALTER TABLE `test` DROP CONSTRAINT `test_t4_check`;
+    ALTER TABLE `test` DROP CONSTRAINT `test_t5_check`;
+    ALTER TABLE `test` DROP CONSTRAINT `test_t6_check`;
+  min_version: '8.0'
+  legacy_ignore_quotes: false
 ColumnCheck:
   flavor: "!mariadb"
   desired: |
@@ -144,7 +185,6 @@ CheckInClauseWithMultipleConditions:
     );
   min_version: '8.0'
 AddCheckConstraintWithIn:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE `documents` (
       `id` int PRIMARY KEY,
@@ -159,10 +199,9 @@ AddCheckConstraintWithIn:
   up: |
     ALTER TABLE `documents` ADD CONSTRAINT `documents_state_chk` CHECK (state in ('draft', 'review', 'published', 'archived'));
   down: |
-    ALTER TABLE `documents` DROP CHECK `documents_state_chk`;
+    ALTER TABLE `documents` DROP CONSTRAINT `documents_state_chk`;
   min_version: '8.0'
 ModifyCheckConstraintIn:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE `tasks` (
       `id` int PRIMARY KEY,
@@ -176,14 +215,13 @@ ModifyCheckConstraintIn:
       CONSTRAINT `tasks_status_chk` CHECK (`status` IN ('todo', 'in_progress', 'done'))
     );
   up: |
-    ALTER TABLE `tasks` DROP CHECK `tasks_status_chk`;
+    ALTER TABLE `tasks` DROP CONSTRAINT `tasks_status_chk`;
     ALTER TABLE `tasks` ADD CONSTRAINT `tasks_status_chk` CHECK (status in ('todo', 'in_progress', 'done'));
   down: |
-    ALTER TABLE `tasks` DROP CHECK `tasks_status_chk`;
+    ALTER TABLE `tasks` DROP CONSTRAINT `tasks_status_chk`;
     ALTER TABLE `tasks` ADD CONSTRAINT `tasks_status_chk` CHECK (status in ('todo', 'in_progress'));
   min_version: '8.0'
 DropCheckConstraintWithIn:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE `events` (
       `id` int PRIMARY KEY,
@@ -196,7 +234,7 @@ DropCheckConstraintWithIn:
       `type` varchar(20)
     );
   up: |
-    ALTER TABLE `events` DROP CHECK `events_type_chk`;
+    ALTER TABLE `events` DROP CONSTRAINT `events_type_chk`;
   down: |
     ALTER TABLE `events` ADD CONSTRAINT `events_type_chk` CHECK (type in ('public', 'private'));
   min_version: '8.0'
@@ -281,7 +319,6 @@ CheckDuplicateValuesInOrChain:
   down: ""
   min_version: '8.0'
 CheckRowValueConstructorMultipleInnerValues:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE `test_multi` (
       `col_a` int,
@@ -295,10 +332,10 @@ CheckRowValueConstructorMultipleInnerValues:
       CONSTRAINT `test_multi_chk` CHECK ((`col_a`, `col_b`) IN ((1, 3), (2, 4)))
     );
   up: |
-    ALTER TABLE `test_multi` DROP CHECK `test_multi_chk`;
+    ALTER TABLE `test_multi` DROP CONSTRAINT `test_multi_chk`;
     ALTER TABLE `test_multi` ADD CONSTRAINT `test_multi_chk` CHECK ((col_a, col_b) in ((1, 3), (2, 4)));
   down: |
-    ALTER TABLE `test_multi` DROP CHECK `test_multi_chk`;
+    ALTER TABLE `test_multi` DROP CONSTRAINT `test_multi_chk`;
     ALTER TABLE `test_multi` ADD CONSTRAINT `test_multi_chk` CHECK ((col_a, col_b) in ((3, 1), (2, 4)));
   min_version: '8.0'
 CheckRowValueConstructorOuterOrderShouldMatch:
@@ -328,3 +365,82 @@ TableWithCommentAndDefaults:
       `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       `deleted_at` datetime DEFAULT null
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CheckConstraintWithCastAsChar:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      name varchar(20),
+      CONSTRAINT users_name_check CHECK (CAST(name AS CHAR) <> 'x')
+    );
+  min_version: '8.0.16'
+CheckConstraintWithMixedCaseColumn:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      userAge int,
+      CONSTRAINT users_age_check CHECK (userAge > 0)
+    );
+  min_version: '8.0.16'
+CheckConstraintWithMixedCaseColumnLegacyIgnoreQuotes:
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      userAge int,
+      CONSTRAINT users_age_check CHECK (userAge > 0)
+    );
+  min_version: '8.0.16'
+ChangeCheckConstraintMixedCaseColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      userAge int,
+      userRank int,
+      CONSTRAINT users_check CHECK (userAge > 0)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      userAge int,
+      userRank int,
+      CONSTRAINT users_check CHECK (userRank > 0)
+    );
+  up: |
+    ALTER TABLE users DROP CONSTRAINT `users_check`;
+    ALTER TABLE users ADD CONSTRAINT users_check CHECK (userRank > 0);
+  down: |
+    ALTER TABLE users DROP CONSTRAINT `users_check`;
+    ALTER TABLE users ADD CONSTRAINT users_check CHECK (userAge > 0);
+  min_version: '8.0.16'
+CheckConstraintWithCaseExpr:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      num int,
+      CONSTRAINT users_num_check CHECK (CASE WHEN num > 0 THEN 1 ELSE 0 END = 1)
+    );
+  min_version: '8.0.16'
+ChangeCheckConstraintCaseExprResult:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      num int,
+      CONSTRAINT users_num_check CHECK (CASE WHEN num > 0 THEN 1 ELSE 0 END = 1)
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL PRIMARY KEY,
+      num int,
+      CONSTRAINT users_num_check CHECK (CASE WHEN num > 0 THEN 1 ELSE 2 END = 1)
+    );
+  up: |
+    ALTER TABLE users DROP CONSTRAINT `users_num_check`;
+    ALTER TABLE users ADD CONSTRAINT users_num_check CHECK (case when num > 0 then 1 else 2 end = 1);
+  down: |
+    ALTER TABLE users DROP CONSTRAINT `users_num_check`;
+    ALTER TABLE users ADD CONSTRAINT users_num_check CHECK (case when num > 0 then 1 else 0 end = 1);
+  min_version: '8.0.16'

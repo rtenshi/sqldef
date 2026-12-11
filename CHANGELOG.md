@@ -1,3 +1,266 @@
+## [v3.11.31](https://github.com/sqldef/sqldef/compare/v3.11.30...v3.11.31) - 2026-11-26
+
+- psqldef: resolve expression types to compare PostgreSQL's implicit casts by @gfx in https://github.com/sqldef/sqldef/pull/1447
+- ci: make parser.go a generated file with a single writer by @moznion in https://github.com/sqldef/sqldef/pull/1391
+- psqldef: compare trigger WHEN conditions as expressions by @moznion in https://github.com/sqldef/sqldef/pull/1458
+
+## [v3.11.30](https://github.com/sqldef/sqldef/compare/v3.11.29...v3.11.30) - 2026-11-11
+
+- build(deps): bump the github-actions group with 4 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1437
+- build(deps): bump golang from 1.27.1-alpine to 1.27.2-alpine in the docker group by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1435
+- build(deps): bump the gomod group with 5 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1436
+- psqldef: fix view default names, quoted identifiers and WITHIN GROUP left by #1433 by @gfx in https://github.com/sqldef/sqldef/pull/1443
+- mysqldef: support MySQL index hints in views (multiple hints, PRIMARY, KEY, FOR) by @gunyoki in https://github.com/sqldef/sqldef/pull/1444
+- psqldef: manage column collations and compare expressions case-correctly by @gfx in https://github.com/sqldef/sqldef/pull/1445
+
+## [v3.11.29](https://github.com/sqldef/sqldef/compare/v3.11.28...v3.11.29) - 2026-10-30
+
+- psqldef: support LATERAL and functions in FROM by @gfx in https://github.com/sqldef/sqldef/pull/1433
+
+## [v3.11.28](https://github.com/sqldef/sqldef/compare/v3.11.27...v3.11.28) - 2026-10-27
+
+- psqldef: keep what belongs to an object the filters leave out by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1405
+- psqldef: quote PRIMARY KEY and CHECK constraint names in export by @178inaba in https://github.com/sqldef/sqldef/pull/1410
+- psqldef: name the argument types when dropping an overloaded function by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1404
+- psqldef: support REFERENCING transition tables in CREATE TRIGGER by @TakehiroT in https://github.com/sqldef/sqldef/pull/1421
+- schema: emit a desired CREATE INDEX as an inputStatement by @moznion in https://github.com/sqldef/sqldef/pull/1425
+- schema: hold back a function's CREATE when its DROP is held back by @moznion in https://github.com/sqldef/sqldef/pull/1426
+- psqldef: skip comments on the primary key index of a filtered table by @moznion in https://github.com/sqldef/sqldef/pull/1428
+- psqldef: match overloaded functions by their argument types by @moznion in https://github.com/sqldef/sqldef/pull/1429
+- parser: accept COLLATE after other column constraints by @moznion in https://github.com/sqldef/sqldef/pull/1431
+- parser: stop parsing when a grammar action reports an error by @moznion in https://github.com/sqldef/sqldef/pull/1430
+
+## [v3.11.27](https://github.com/sqldef/sqldef/compare/v3.11.26...v3.11.27) - 2026-10-24
+
+- build(deps): bump golang from 1.27.0-alpine to 1.27.1-alpine in the docker group by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1406
+- build(deps): bump the github-actions group with 5 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1408
+- build(deps): bump the gomod group with 5 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1407
+- psqldef: detect argument-only changes to a function by @gfx in https://github.com/sqldef/sqldef/pull/1414
+- schema: decide skipped DROP and REVOKE statements from their types by @178inaba in https://github.com/sqldef/sqldef/pull/1400
+
+## [v3.11.26](https://github.com/sqldef/sqldef/compare/v3.11.25...v3.11.26) - 2026-10-01
+
+- schema: generate ALTER TABLE and index statements as typed changes by @178inaba in https://github.com/sqldef/sqldef/pull/1394
+- psqldef: add manage.owner to manage ownership separately from privileges by @gfx in https://github.com/sqldef/sqldef/pull/1402
+- psqldef: round-trip a type modifier that holds identifiers by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1397
+
+## [v3.11.25](https://github.com/sqldef/sqldef/compare/v3.11.24...v3.11.25) - 2026-09-29
+
+- psqldef: match unnamed indexes and constraints by definition by @178inaba in https://github.com/sqldef/sqldef/pull/1378
+- schema: stop enable_drop from skipping ALTER TABLE whose literal spells a drop by @moznion in https://github.com/sqldef/sqldef/pull/1389
+- mysqldef: compare CHECK and generated column expressions with mixed-case columns and CASE by @moznion in https://github.com/sqldef/sqldef/pull/1390
+- psqldef: make OUT / INOUT / VARIADIC functions idempotent by @178inaba in https://github.com/sqldef/sqldef/pull/1336
+- psqldef: map CONCURRENTLY of CREATE INDEX in the pgquery parser by @178inaba in https://github.com/sqldef/sqldef/pull/1393
+- parser: accept uuid as an unquoted identifier by @halkt in https://github.com/sqldef/sqldef/pull/1398
+- psqldef: export multiple single-column CHECKs on the same column as table constraints by @moznion in https://github.com/sqldef/sqldef/pull/1396
+- psqldef: keep every grantee in an exported GRANT by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1395
+
+## [v3.11.24](https://github.com/sqldef/sqldef/compare/v3.11.23...v3.11.24) - 2026-09-25
+
+- psqldef: cover the NOT expression normalization paths #1342 left untested by @moznion in https://github.com/sqldef/sqldef/pull/1363
+- psqldef: fix ownership diffs and view recreation by @gfx in https://github.com/sqldef/sqldef/pull/1376
+- parser: accept 15 SQL Server keywords as identifiers by @178inaba in https://github.com/sqldef/sqldef/pull/1373
+- mysqldef: preserve parentheses around literal DEFAULT values by @zaneli in https://github.com/sqldef/sqldef/pull/1361
+- psqldef: stop revoking privileges on a view that is being dropped by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1379
+- psqldef: read table privileges from the ACL, not information_schema by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1380
+- psqldef: preserve time zone modifier in timestamp/time cast targets by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1339
+- psqldef: apply `--skip-extension` to all schema inputs by @asfrgrtgd in https://github.com/sqldef/sqldef/pull/1338
+- mysqldef: stop bulk_alter from skipping non-destructive actions by @178inaba in https://github.com/sqldef/sqldef/pull/1377
+- psqldef: keep IN in generated CHECK DDL and converge OR chains on ENUM columns by @178inaba in https://github.com/sqldef/sqldef/pull/1369
+- psqldef: accept stream as an identifier by removing the dead STREAM token by @dim0627 in https://github.com/sqldef/sqldef/pull/1371
+- psqldef: diff split desired GRANTs for the same object/grantee once by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1341
+- psqldef: resolve an index collation before comparing it by @moznion in https://github.com/sqldef/sqldef/pull/1382
+- psqldef: stop emitting COMMENT ... IS NULL for a view that is being dropped by @moznion in https://github.com/sqldef/sqldef/pull/1383
+- psqldef: collapse privileges granted by multiple grantors by @moznion in https://github.com/sqldef/sqldef/pull/1384
+- psqldef: detect cast type changes on non-literal DEFAULT expressions by @moznion in https://github.com/sqldef/sqldef/pull/1385
+- psqldef: emit each privilege change once per grantee by @moznion in https://github.com/sqldef/sqldef/pull/1386
+- psqldef: keep the grant option granted by any desired GRANT by @moznion in https://github.com/sqldef/sqldef/pull/1387
+- psqldef: diff a renamed table's privileges under its new name by @moznion in https://github.com/sqldef/sqldef/pull/1362
+- psqldef: support CREATE CONSTRAINT TRIGGER (deferrable triggers) by @ceftx in https://github.com/sqldef/sqldef/pull/1333
+- mysqldef: parse CHARSET in CAST AS CHAR and ignore its implicit charset in DEFAULT comparison by @zaneli in https://github.com/sqldef/sqldef/pull/1381
+- psqldef: keep privileges structured instead of re-parsing their SQL by @moznion in https://github.com/sqldef/sqldef/pull/1365
+- psqldef: accept WHEN on CREATE CONSTRAINT TRIGGER by @moznion in https://github.com/sqldef/sqldef/pull/1388
+
+## [v3.11.23](https://github.com/sqldef/sqldef/compare/v3.11.22...v3.11.23) - 2026-09-17
+
+- parser: drop the never-reduced duplicate rule in function_call_generic by @178inaba in https://github.com/sqldef/sqldef/pull/1356
+- psqldef: emit the operator class before ASC/DESC on index columns by @moznion in https://github.com/sqldef/sqldef/pull/1288
+- psqldef: stop losing index clauses in quote-aware mode by @gfx in https://github.com/sqldef/sqldef/pull/1372
+
+## [v3.11.22](https://github.com/sqldef/sqldef/compare/v3.11.21...v3.11.22) - 2026-09-16
+
+- parser: simplify string concat CHECK test, keep column-level coverage by @178inaba in https://github.com/sqldef/sqldef/pull/1331
+- Fix TRIM expression normalization for CHECK constraints by @wreulicke in https://github.com/sqldef/sqldef/pull/1349
+- psqldef: parse ALTER TABLE ONLY UNIQUE constraints in the generic parser by @e-koma in https://github.com/sqldef/sqldef/pull/1360
+- psqldef: treat MySQL-only UNUSED keywords as identifiers by @dim0627 in https://github.com/sqldef/sqldef/pull/1358
+- psqldef: make IS NOT DISTINCT FROM idempotent in CHECK constraints and partial indexes by @178inaba in https://github.com/sqldef/sqldef/pull/1342
+- psqldef: accept unquoted key as a column reference in the generic parser by @178inaba in https://github.com/sqldef/sqldef/pull/1330
+- parser: allow STRICT, WITHOUT and PRAGMA as identifiers by @mattn in https://github.com/sqldef/sqldef/pull/1364
+- feat(sqlite3def): support bracket-quoted identifiers by @knaka in https://github.com/sqldef/sqldef/pull/1367
+
+## [v3.11.21](https://github.com/sqldef/sqldef/compare/v3.11.20...v3.11.21) - 2026-09-13
+
+- parser: disable goyacc line directives by @gfx in https://github.com/sqldef/sqldef/pull/1354
+- build(deps): bump golang from 1.26.5-alpine to 1.27.0-alpine in the docker group by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1346
+- mysqldef: Add --disable-ddl-transaction flag by @zaneli in https://github.com/sqldef/sqldef/pull/1321
+- build(deps): bump the gomod group with 3 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1347
+- build(deps): bump the github-actions group with 5 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1348
+- psqldef: support `FOR EACH STATEMENT` triggers by @moznion in https://github.com/sqldef/sqldef/pull/1335
+- psqldef: skip REVOKE for privileges on dropped or renamed tables by @draftcode in https://github.com/sqldef/sqldef/pull/1337
+- psqldef: allow LANGUAGE as an unquoted identifier in the generic parser by @e-koma in https://github.com/sqldef/sqldef/pull/1351
+- psqldef: parse column references inside ARRAY[...] and keep their quotes by @178inaba in https://github.com/sqldef/sqldef/pull/1304
+- psqldef: accept a parenthesized comparison as a comparison operand by @dim0627 in https://github.com/sqldef/sqldef/pull/1329
+- parser: drop duplicate NEWID/NEWSEQUENTIALID default value rules by @178inaba in https://github.com/sqldef/sqldef/pull/1308
+- sqlite3def: accept and ignore DELETE / PRAGMA statements from Cloudflare D1 schema exports by @knaka in https://github.com/sqldef/sqldef/pull/1352
+
+## [v3.11.20](https://github.com/sqldef/sqldef/compare/v3.11.19...v3.11.20) - 2026-08-19
+
+- psqldef: filter object owners by TargetSchema in export by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1325
+- fix(mysqldef): support CAST(... AS type ARRAY) in multi-valued index parsing  by @masuyu in https://github.com/sqldef/sqldef/pull/1298
+- psqldef: update changed functions with CREATE OR REPLACE instead of DROP + CREATE by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1302
+- psqldef: support @renamed from= on CREATE TYPE for ENUM type renames by @178inaba in https://github.com/sqldef/sqldef/pull/1319
+- psqldef: manage unnamed CHECK constraints by definition instead of predicting server-generated names by @asfrgrtgd in https://github.com/sqldef/sqldef/pull/1324
+- psqldef: support NULLS NOT DISTINCT unique constraints by @chezou in https://github.com/sqldef/sqldef/pull/1332
+
+## [v3.11.19](https://github.com/sqldef/sqldef/compare/v3.11.18...v3.11.19) - 2026-08-06
+
+- build(deps): bump actions/checkout from 7.0.0 to 7.0.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1318
+- build(deps): bump docker/build-push-action from 7.2.0 to 7.3.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1317
+- build(deps): bump docker/login-action from 4.2.0 to 4.5.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1314
+- build(deps): bump actions/attest-build-provenance from 4.1.0 to 4.1.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1316
+- build(deps): bump github.com/k0kubun/pp/v3 from 3.5.1 to 3.5.2 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1312
+- build(deps): bump docker/setup-buildx-action from 4.1.0 to 4.2.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1311
+- build(deps): bump golang.org/x/sync from 0.21.0 to 0.22.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1315
+- psqldef: detect operator class changes on index columns by @moznion in https://github.com/sqldef/sqldef/pull/1287
+- psqldef: support manage.function as the next slice of the manage: RFC by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1300
+- psqldef: fix same-named foreign keys on different tables being merged in export by @asfrgrtgd in https://github.com/sqldef/sqldef/pull/1303
+- build(deps): bump golang from 1.26.4-alpine to 1.26.5-alpine by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1309
+- build(deps): bump modernc.org/sqlite from 1.53.0 to 1.55.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1310
+- psqldef: manage table/view ownership declaratively (ALTER TABLE ... OWNER TO) by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1301
+- build(deps): bump golang.org/x/term from 0.44.0 to 0.45.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1313
+- build: remove the redundant parser-v make target by @178inaba in https://github.com/sqldef/sqldef/pull/1306
+- psqldef: accept parenthesized leading operands in set operations in the generic parser by @asfrgrtgd in https://github.com/sqldef/sqldef/pull/1307
+- build(deps): group Dependabot updates per ecosystem by @gfx in https://github.com/sqldef/sqldef/pull/1322
+- build(deps): bump the github-actions group with 7 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1323
+
+## [v3.11.18](https://github.com/sqldef/sqldef/compare/v3.11.17...v3.11.18) - 2026-07-30
+
+- psqldef: support operator classes on expression index columns by @moznion in https://github.com/sqldef/sqldef/pull/1286
+- psqldef: fix non-idempotent IN (...) in CHECK constraints and partial indexes by @178inaba in https://github.com/sqldef/sqldef/pull/1295
+- psqldef: support manage.privilege as the next slice of the manage: RFC by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1296
+- fix: classify destructive DDLs by leading keyword, not whole-text substrings by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1297
+
+## [v3.11.17](https://github.com/sqldef/sqldef/compare/v3.11.16...v3.11.17) - 2026-07-27
+
+- psqldef: allow COMMENT as an unquoted column name in the generic parser by @178inaba in https://github.com/sqldef/sqldef/pull/1291
+- fix(psqldef): prevent SIGSEGV on ALTER TABLE with nil AlterTableCmd.Def by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1279
+- feat(MySQL): add --bulk-alter to fuse ALTER TABLE actions per table  by @exoego in https://github.com/sqldef/sqldef/pull/1201
+- feat(psqldef): extend managed_roles privilege coverage (WITH GRANT OPTION, sequences, columns) by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1285
+- psqldef: Fix unnamed composite unique names by @takaram in https://github.com/sqldef/sqldef/pull/1292
+- fix: don't misclassify CREATE/COMMENT statements as destructive DDLs by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1294
+
+## [v3.11.16](https://github.com/sqldef/sqldef/compare/v3.11.15...v3.11.16) - 2026-07-21
+
+- [RFC] new feature for object management (`manage:` section in config) by @gfx in https://github.com/sqldef/sqldef/pull/1072
+- docs(agents): treat pgquery fallback as a bug, not a supported path by @gfx in https://github.com/sqldef/sqldef/pull/1278
+- psqldef: support manage.extension as a forward-compatible slice of the manage: RFC by @gfx in https://github.com/sqldef/sqldef/pull/1284
+
+## [v3.11.15](https://github.com/sqldef/sqldef/compare/v3.11.14...v3.11.15) - 2026-07-17
+
+- psqldef: scope generic-parser syntax errors to the offending statement by @gfx in https://github.com/sqldef/sqldef/pull/1280
+- psqldef: allow TRIGGER and INDEX as unquoted identifiers in the generic parser by @gfx in https://github.com/sqldef/sqldef/pull/1282
+
+## [v3.11.14](https://github.com/sqldef/sqldef/compare/v3.11.13...v3.11.14) - 2026-07-15
+
+- build(deps): bump actions/download-artifact from 4 to 8 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1269
+- build(deps): bump golang.org/x/term from 0.42.0 to 0.44.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1268
+- build(deps): bump Songmu/tagpr from 1.18.0 to 1.20.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1266
+- psqldef: escape embedded double quotes when quoting identifiers by @greymoth-jp in https://github.com/sqldef/sqldef/pull/1261
+- build(deps): bump actions/checkout from 6.0.1 to 7.0.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1262
+- build(deps): bump golang.org/x/sync from 0.20.0 to 0.21.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1267
+- build(deps): bump docker/metadata-action from 5.10.0 to 6.1.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1263
+- build(deps): bump actions/setup-go from 6.1.0 to 6.5.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1265
+- psqldef: convert set operations and RangeSubselect in pgquery fallback by @asfrgrtgd in https://github.com/sqldef/sqldef/pull/1260
+- build(deps): bump modernc.org/sqlite from 1.50.1 to 1.53.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1264
+- fix(psqldef): deterministic, dependency-safe view/matview order in --export by @gfx in https://github.com/sqldef/sqldef/pull/1277
+- build(deps): bump golang.org/x/crypto from 0.50.0 to 0.52.0 in the go_modules group across 1 directory by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1276
+
+## [v3.11.13](https://github.com/sqldef/sqldef/compare/v3.11.12...v3.11.13) - 2026-07-03
+- psqldef: support ALTER TABLE ... ROW LEVEL SECURITY by @hokaccha in https://github.com/sqldef/sqldef/pull/1270
+- psqldef: fix CREATE POLICY handling (optional clauses, non-default schemas, no-op text casts) by @hokaccha in https://github.com/sqldef/sqldef/pull/1271
+- psqldef: handle || in policy expression cast stripping, add unit tests by @hokaccha in https://github.com/sqldef/sqldef/pull/1273
+
+## [v3.11.12](https://github.com/sqldef/sqldef/compare/v3.11.11...v3.11.12) - 2026-06-23
+- psqldef: parse unnamed and ALTER TABLE ONLY EXCLUDE constraints in the generic parser by @gfx in https://github.com/sqldef/sqldef/pull/1254
+- Fix pgquery multi-arg bool expressions by @tsukuneA1 in https://github.com/sqldef/sqldef/pull/1253
+- psqldef: support unnamed EXCLUDE constraints end-to-end (match by definition) by @gfx in https://github.com/sqldef/sqldef/pull/1256
+- Add MySQL CREATE EVENT / ALTER EVENT / DROP EVENT support by @Schnouki in https://github.com/sqldef/sqldef/pull/1131
+- fix(mysqldef): wrap functional key parts in ADD/CREATE INDEX emit (1064) by @modasserbillah in https://github.com/sqldef/sqldef/pull/1258
+
+## [v3.11.11](https://github.com/sqldef/sqldef/compare/v3.11.10...v3.11.11) - 2026-06-17
+- psqldef: fix money rounding and interval field-qualifier canonicalization by @gfx in https://github.com/sqldef/sqldef/pull/1251
+
+## [v3.11.10](https://github.com/sqldef/sqldef/compare/v3.11.9...v3.11.10) - 2026-06-17
+- psqldef: support typed literals in CHECK/WHERE/ARRAY, money, and interval field qualifiers by @gfx in https://github.com/sqldef/sqldef/pull/1249
+
+## [v3.11.9](https://github.com/sqldef/sqldef/compare/v3.11.8...v3.11.9) - 2026-06-17
+- parser: accept json/jsonb/uuid and hex bit literals in DEFAULT position by @gfx in https://github.com/sqldef/sqldef/pull/1247
+
+## [v3.11.8](https://github.com/sqldef/sqldef/compare/v3.11.7...v3.11.8) - 2026-06-16
+- parser: accept numeric/integer/boolean typed-literal in DEFAULT position by @gfx in https://github.com/sqldef/sqldef/pull/1245
+
+## [v3.11.7](https://github.com/sqldef/sqldef/compare/v3.11.6...v3.11.7) - 2026-06-16
+- parser: accept interval typed-literal in DEFAULT position by @gfx in https://github.com/sqldef/sqldef/pull/1243
+
+## [v3.11.6](https://github.com/sqldef/sqldef/compare/v3.11.5...v3.11.6) - 2026-06-16
+- parser: accept un-parenthesized AT TIME ZONE in DEFAULT and index expressions by @gfx in https://github.com/sqldef/sqldef/pull/1241
+
+## [v3.11.5](https://github.com/sqldef/sqldef/compare/v3.11.4...v3.11.5) - 2026-06-15
+- Support the AT TIME ZONE operator in the generic parser by @gfx in https://github.com/sqldef/sqldef/pull/1238
+- parser: accept MODE as a non-reserved keyword identifier by @gfx in https://github.com/sqldef/sqldef/pull/1240
+- psqldef: retry generic parser for ignored statements in auto mode by @178inaba in https://github.com/sqldef/sqldef/pull/1226
+
+## [v3.11.4](https://github.com/sqldef/sqldef/compare/v3.11.3...v3.11.4) - 2026-06-07
+- fix: extension is a non-reserved keyword by @infogulch in https://github.com/sqldef/sqldef/pull/1217
+- psqldef: parse || as string concatenation in PostgreSQL mode by @178inaba in https://github.com/sqldef/sqldef/pull/1219
+- fix: mysql emit DROP CONSTRAINT (not DROP CHECK) for MariaDB compatibility by @TiBata in https://github.com/sqldef/sqldef/pull/1223
+- psqldef: fix N+1 query issue in PostgreSQL exportTableDDL by @karamaru-alpha in https://github.com/sqldef/sqldef/pull/1237
+- build(deps): bump actions/attest-build-provenance from 3.2.0 to 4.1.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1236
+- build(deps): bump github.com/go-sql-driver/mysql from 1.9.3 to 1.10.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1233
+- build(deps): bump docker/build-push-action from 7.1.0 to 7.2.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1234
+- build(deps): bump actions/create-github-app-token from 3.1.1 to 3.2.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1235
+- build(deps): bump modernc.org/sqlite from 1.50.0 to 1.50.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1231
+- build(deps): bump docker/login-action from 4.0.0 to 4.2.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1230
+- ci: run all packages with tests in CI via a test-core job by @178inaba in https://github.com/sqldef/sqldef/pull/1225
+- build(deps): bump github.com/microsoft/go-mssqldb from 1.9.8 to 1.10.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1232
+- build(deps): bump docker/setup-buildx-action from 4.0.0 to 4.1.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1229
+- build(deps): bump golang from 1.26.0-alpine to 1.26.4-alpine by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1227
+- parser: fix Format silently dropping constraints in CREATE TABLE round-trip by @178inaba in https://github.com/sqldef/sqldef/pull/1224
+
+## [v3.11.3](https://github.com/sqldef/sqldef/compare/v3.11.2...v3.11.3) - 2026-05-24
+- fix: mysql view normalization recurses into subqueries and unwraps JOIN parens by @TiBata in https://github.com/sqldef/sqldef/pull/1213
+- feat: add --check flag for CI gating of schema drift by @TiBata in https://github.com/sqldef/sqldef/pull/1214
+- psqldef: emit USING clause for ALTER COLUMN TYPE between string and enum types by @mihyaeru21 in https://github.com/sqldef/sqldef/pull/1215
+- fix: sqlite3def: tolerate generated column without VIRTUAL/STORED keyword by @infogulch in https://github.com/sqldef/sqldef/pull/1216
+
+## [v3.11.2](https://github.com/sqldef/sqldef/compare/v3.11.1...v3.11.2) - 2026-05-16
+- Fix CHANGELOG.md by @yuku in https://github.com/sqldef/sqldef/pull/1188
+- Error by working with postgres and partitions. Cannot work with indexes or constrains on partitions. by @rtenshi in https://github.com/sqldef/sqldef/pull/1190
+- build(deps): bump actions/upload-artifact from 7.0.0 to 7.0.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1196
+- build(deps): bump modernc.org/sqlite from 1.47.0 to 1.50.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1197
+- build(deps): bump dependabot/fetch-metadata from 2.3.0 to 3.1.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1198
+- build(deps): bump github.com/lib/pq from 1.12.0 to 1.12.3 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1199
+- fix: allow KEY as column name in generic parser by @178inaba in https://github.com/sqldef/sqldef/pull/1202
+- build(deps): bump golang.org/x/term from 0.41.0 to 0.42.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1194
+- build(deps): bump lewagon/wait-on-check-action from 1.4.1 to 1.7.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1195
+- build(deps): bump docker/build-push-action from 6.19.2 to 7.1.0 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1200
+- [FIX] PG: Unflatten view export by @FinnLang-Kettner in https://github.com/sqldef/sqldef/pull/1191
+- build(deps): bump actions/create-github-app-token from 3.0.0 to 3.1.1 by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1193
+- psqldef: order CREATE FUNCTION correctly relative to tables, types, and domains by @178inaba in https://github.com/sqldef/sqldef/pull/1209
+- psqldef: support DEFAULT and IN/OUT/INOUT/VARIADIC in CREATE FUNCTION by @178inaba in https://github.com/sqldef/sqldef/pull/1210
+- fix: mysql parser regression on USING HASH index_type after #1036 by @TiBata in https://github.com/sqldef/sqldef/pull/1211
+- fix: mysql treat MariaDB longtext+json_valid CHECK as equivalent to json by @TiBata in https://github.com/sqldef/sqldef/pull/1212
+
 ## [v3.11.1](https://github.com/sqldef/sqldef/compare/v3.11.0...v3.11.1) - 2026-04-20
 - chore: upgrade tagpr to v1.18.0 by @gfx in https://github.com/sqldef/sqldef/pull/1180
 - Fix partial index WHERE IN/NOT IN idempotency for unsorted values by @shiroemons in https://github.com/sqldef/sqldef/pull/1182

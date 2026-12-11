@@ -41,7 +41,15 @@ type TestCase struct {
 	Config             struct { // Optional config settings for the test
 		CreateIndexConcurrently bool `yaml:"create_index_concurrently"`
 		DisableDdlTransaction   bool `yaml:"disable_ddl_transaction"`
+		BulkAlter               bool `yaml:"bulk_alter"`
 	} `yaml:"config"`
+	Manage struct {
+		Extension *[]database.ManageObjectRule `yaml:"extension"`
+		Function  *[]database.ManageObjectRule `yaml:"function"`
+		Privilege *[]database.ManageObjectRule `yaml:"privilege"`
+		Owner     any                          `yaml:"owner"` // parsed into ManageOwner by ReadTests
+	} `yaml:"manage"`
+	ManageOwner *database.ManageOwnerConfig `yaml:"-"`
 }
 
 func init() {
@@ -128,6 +136,21 @@ func ReadTests(pattern string) (map[string]TestCase, error) {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 
+		// A null manage.owner decodes like an omitted one, so read the keys to reject it as psqldef does.
+		var manageKeys map[string]struct {
+			Manage map[string]any `yaml:"manage"`
+		}
+		if err := yaml.Unmarshal(buf, &manageKeys); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		for name, test := range tests {
+			if owner, ok := manageKeys[name].Manage["owner"]; ok {
+				if test.ManageOwner, err = database.ParseManageOwner(owner); err != nil {
+					return nil, fmt.Errorf("%s: test case '%s': %w", file, name, err)
+				}
+			}
+		}
+
 		for name, test := range tests {
 			// Check for deprecated 'output' field
 			if test.Output != nil {
@@ -177,11 +200,34 @@ func RunTest(t *testing.T, db database.Database, test TestCase, mode schema.Gene
 		legacyIgnoreQuotes = *test.LegacyIgnoreQuotes
 	}
 
+	for name, rules := range map[string]*[]database.ManageObjectRule{
+		"extension": test.Manage.Extension,
+		"function":  test.Manage.Function,
+		"privilege": test.Manage.Privilege,
+	} {
+		if rules == nil {
+			continue
+		}
+		for _, rule := range *rules {
+			if rule.Target == "" {
+				continue
+			}
+			if _, err := database.CompileManageTarget(rule.Target); err != nil {
+				t.Fatalf("manage.%s: invalid target regexp %q: %s", name, rule.Target, err)
+			}
+		}
+	}
+
 	config := database.GeneratorConfig{
 		ManagedRoles:            test.ManagedRoles,
+		ManageExtensions:        test.Manage.Extension,
+		ManageFunctions:         test.Manage.Function,
+		ManagePrivileges:        test.Manage.Privilege,
+		ManageOwner:             test.ManageOwner,
 		EnableDrop:              *test.EnableDrop,
 		CreateIndexConcurrently: test.Config.CreateIndexConcurrently,
 		DisableDdlTransaction:   test.Config.DisableDdlTransaction,
+		BulkAlter:               test.Config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,
 	}
 
@@ -385,6 +431,7 @@ func (l *stringLogger) String() string {
 // This mimics the behavior of running psqldef/mysqldef/etc from the command line
 func ApplyWithOutput(db database.Database, mode schema.GeneratorMode, sqlParser database.Parser, desiredDDLs string, config database.GeneratorConfig) (string, error) {
 	db.SetGeneratorConfig(config)
+	config = db.GetGeneratorConfig()
 
 	currentDDLs, err := db.ExportDDLs()
 	if err != nil {

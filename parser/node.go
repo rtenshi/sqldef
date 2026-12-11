@@ -18,8 +18,11 @@ package parser
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // SQLNode defines the interface for all nodes
@@ -31,6 +34,256 @@ type SQLNode interface {
 // nodeBuffer extends strings.Builder to format SQLNode easily.
 type nodeBuffer struct {
 	strings.Builder
+	// postgresQuotes keeps the double quotes of quoted identifiers, which PostgreSQL would
+	// otherwise fold to lowercase or reject as reserved words
+	postgresQuotes bool
+	// foldUnquoted writes unquoted identifiers in lowercase, as PostgreSQL folds them
+	foldUnquoted bool
+	// comparisonKey writes identifiers as placeholders into protected, so that a comparison key
+	// can fold the case of everything else, and records string literals into literals
+	comparisonKey  bool
+	foldQuoted     bool
+	dropQualifiers bool
+	// omittedSchemas are the schemas left out of table and function names, as PostgreSQL leaves
+	// out a schema on the search path when it reads an expression back
+	omittedSchemas []string
+	// dropSchemas leaves out every schema of table and function names
+	dropSchemas bool
+	// omittedTypeSchemas are left out of type names besides omittedSchemas
+	omittedTypeSchemas []string
+	// noOpCast reports the casts of columns that PostgreSQL drops, which are left out
+	noOpCast                  NoOpCastFunc
+	unknownTypesCaseSensitive bool
+	untypedRegLiterals        bool
+	reduceLiteralNames        bool
+	protected                 []string
+	literals                  []keyLiteral
+	// literalType is the type of the cast whose operand is being formatted
+	literalType string
+}
+
+// keyLiteral is a string literal in a comparison key
+type keyLiteral struct {
+	value string
+	// typeName is the type the literal is cast to, if any
+	typeName string
+}
+
+func (buf *nodeBuffer) omitsSchema(schema Ident) bool {
+	return buf.dropSchemas || buf.inSchemas(schema, buf.omittedSchemas)
+}
+
+// inSchemas reports whether a schema is one of schemas, which are written as PostgreSQL stores them
+func (buf *nodeBuffer) inSchemas(schema Ident, schemas []string) bool {
+	name := schema.Name
+	if !schema.Quoted || buf.foldQuoted {
+		name = FoldASCII(name)
+	}
+	for _, omitted := range schemas {
+		if name == omitted || (buf.foldQuoted && name == FoldASCII(omitted)) {
+			return true
+		}
+	}
+	return false
+}
+
+// PostgresNameParts splits a possibly qualified name written in SQL, as the parser gives a collation
+// name. A quoted part such as "en_US.utf8" may contain a dot.
+func PostgresNameParts(name string) []Ident {
+	parts, ok := SplitPostgresName(name)
+	if !ok {
+		panic(fmt.Sprintf("unterminated quoted name: %s", name))
+	}
+	return parts
+}
+
+// SplitPostgresName is PostgresNameParts that reports a name with an unterminated quote instead of
+// panicking, for a name that may be stored without its quotes
+func SplitPostgresName(name string) ([]Ident, bool) {
+	var parts []Ident
+	for name != "" {
+		if rest, ok := strings.CutPrefix(name, `"`); ok {
+			var part strings.Builder
+			for {
+				i := strings.IndexByte(rest, '"')
+				if i < 0 {
+					return nil, false
+				}
+				part.WriteString(rest[:i])
+				rest = rest[i+1:]
+				if !strings.HasPrefix(rest, `"`) {
+					break
+				}
+				part.WriteByte('"')
+				rest = rest[1:]
+			}
+			parts = append(parts, Ident{Name: part.String(), Quoted: true})
+			name = rest
+		} else {
+			end := strings.IndexByte(name, '.')
+			if end < 0 {
+				end = len(name)
+			}
+			parts = append(parts, Ident{Name: name[:end]})
+			name = name[end:]
+		}
+		name = strings.TrimPrefix(name, ".")
+	}
+	return parts, true
+}
+
+// formatCastOperand formats the operand of a cast, recording the type of a literal operand
+func (buf *nodeBuffer) formatCastOperand(operand SQLNode, typeName string) {
+	if isStringLiteral(operand) {
+		buf.literalType = typeName
+	}
+	operand.Format(buf)
+}
+
+func isStringLiteral(node SQLNode) bool {
+	switch n := node.(type) {
+	case literalNode:
+		return true
+	case *SQLVal:
+		return n.Type == StrVal
+	}
+	return false
+}
+
+// isLiteralCaseSignificant reports whether the case of a literal is significant: it is for an
+// untyped literal or one of a string type, but not for one of a type whose constants PostgreSQL
+// rewrites in its own case, such as uuid. A reg* constant is a name, which keeps its case only where
+// it is quoted. The case of other types, such as an enum or a domain over boolean, is significant
+// only if unknownSignificant is set.
+func isLiteralCaseSignificant(literal keyLiteral, unknownSignificant bool) bool {
+	typeName := strings.TrimSuffix(FoldASCII(literal.typeName), "[]")
+	if typeName == "" || isStringType(typeName) {
+		return true
+	}
+	if IsRegType(typeName) {
+		return strings.Contains(literal.value, `"`)
+	}
+	switch typeName {
+	case "bytea", "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
+		"int4multirange", "int8multirange", "nummultirange", "tsmultirange", "tstzmultirange",
+		"datemultirange", "uuid", "boolean", "bool", "smallint", "integer", "int", "int2", "int4",
+		"int8", "bigint", "numeric", "decimal", "real", "float4", "float8", "double precision",
+		"money", "date", "time", "timetz", "time without time zone", "time with time zone",
+		"timestamp", "timestamptz", "timestamp without time zone", "timestamp with time zone",
+		"interval", "inet", "cidr", "macaddr", "macaddr8", "bit", "varbit", "bit varying", "oid",
+		"pg_lsn", "tsvector", "tsquery":
+		return false
+	}
+	return unknownSignificant
+}
+
+// isStringType reports whether a PostgreSQL type is a string type, whose constants keep their case
+func isStringType(typeName string) bool {
+	switch typeName {
+	case "text", "character varying", "varchar", "character", "char", "bpchar", "name", "citext",
+		"json", "jsonb", "xml":
+		return true
+	}
+	return false
+}
+
+// IsSizedStringCast reports whether a cast is to character varying or text with a length
+func IsSizedStringCast(t *ConvertType) bool {
+	if t == nil || t.Length == nil {
+		return false
+	}
+	switch FoldASCII(t.Type) {
+	case "character varying", "varchar", "text":
+		return true
+	}
+	return false
+}
+
+// IsRegType reports whether a type is an OID alias type such as regclass, whose constant names an
+// object
+func IsRegType(typeName string) bool {
+	switch typeName {
+	case "regclass", "regproc", "regprocedure", "regtype", "regnamespace", "regrole", "regoper",
+		"regoperator", "regconfig", "regdictionary", "regcollation":
+		return true
+	}
+	return false
+}
+
+// withoutOmittedSchema writes an object name in a reg* constant as PostgreSQL writes it back:
+// without a schema on the search path, and without quotes where the name needs none
+func (buf *nodeBuffer) withoutOmittedSchema(val string) string {
+	if schema, name, ok := strings.Cut(val, "."); ok && !strings.Contains(schema, `"`) && buf.omitsSchema(Ident{Name: schema}) {
+		val = name
+	}
+	if unquoted, ok := strings.CutPrefix(val, `"`); ok {
+		if name, ok := strings.CutSuffix(unquoted, `"`); ok && needsNoQuotes(name) {
+			return name
+		}
+	}
+	return val
+}
+
+// isObjectName reports whether a string may be what a reg* constant holds with a schema, such as
+// public.t or pg_catalog.lower(text), or a quoted name
+func isObjectName(val string) bool {
+	schema, rest, ok := strings.Cut(val, ".")
+	if !ok {
+		return isNamePart(val) && strings.HasPrefix(val, `"`)
+	}
+	if rest == "" || !isNamePart(schema) {
+		return false
+	}
+	c, _ := utf8.DecodeRuneInString(rest)
+	return c == '"' || isNameStart(c)
+}
+
+// isNamePart reports whether a string is a quoted identifier or one PostgreSQL reads unquoted
+func isNamePart(part string) bool {
+	if quoted, ok := strings.CutPrefix(part, `"`); ok {
+		name, ok := strings.CutSuffix(quoted, `"`)
+		return ok && name != "" && !strings.Contains(name, `"`)
+	}
+	for i, c := range part {
+		if !(isNameStart(c) || i > 0 && (c == '$' || isAsciiDigit(c))) {
+			return false
+		}
+	}
+	return part != ""
+}
+
+// isNameStart reports whether PostgreSQL reads a character as the start of an unquoted identifier
+func isNameStart(c rune) bool {
+	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c >= utf8.RuneSelf
+}
+
+// needsNoQuotes reports whether a name is a lowercase identifier, which PostgreSQL writes unquoted
+// unless it is a keyword
+func needsNoQuotes(name string) bool {
+	if name == "" || !(name[0] == '_' || 'a' <= name[0] && name[0] <= 'z') {
+		return false
+	}
+	for _, c := range []byte(name) {
+		if !(c == '_' || c == '$' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func (buf *nodeBuffer) writeProtected(s string) {
+	buf.WriteString("\x00" + strconv.Itoa(len(buf.protected)) + "\x00")
+	buf.protected = append(buf.protected, s)
+}
+
+// FoldASCII folds an identifier as PostgreSQL does, which lowercases ASCII letters only
+func FoldASCII(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, name)
 }
 
 // Printf mimics fmt.Fprintf(buf, ...), but limited to %s for string and %v for Node.
@@ -81,6 +334,125 @@ func String(node SQLNode) string {
 	return buf.String()
 }
 
+// PostgresString is String for SQL run on PostgreSQL, keeping the quotes of quoted identifiers
+// such as "UserId" and "order"
+func PostgresString(node SQLNode) string {
+	buf := nodeBuffer{postgresQuotes: true}
+	node.Format(&buf)
+	return buf.String()
+}
+
+var protectedPlaceholder = regexp.MustCompile("\x00([0-9]+)\x00")
+
+// ComparisonOptions controls how ComparisonKey and SameForComparison treat identifiers
+type ComparisonOptions struct {
+	// FoldQuoted folds quoted identifiers too, for the legacy mode that ignores quotes
+	FoldQuoted bool
+	// DropQualifiers leaves out the table qualifiers of columns, which pg_get_viewdef() adds or
+	// omits depending on the PostgreSQL version and whether a name is ambiguous
+	DropQualifiers bool
+	// OmittedSchemas are left out of table and function names, as PostgreSQL leaves out a schema on
+	// the search path
+	OmittedSchemas []string
+	// DropSchemas leaves out every schema of table and function names, as sqldef does not know the
+	// search path, which may hold other schemas than the default one
+	DropSchemas bool
+	// OmittedTypeSchemas are left out of type names besides OmittedSchemas
+	OmittedTypeSchemas []string
+	// UnknownTypesCaseSensitive compares the case of a literal of a type that is neither a string
+	// type nor one whose constants PostgreSQL is known to rewrite, such as an enum
+	UnknownTypesCaseSensitive bool
+	// NoOpCast reports the casts of columns that PostgreSQL drops, which are left out
+	NoOpCast NoOpCastFunc
+	// UntypedRegLiterals compares a string literal cast to a reg* type such as regclass without
+	// its cast, as sqldef writes a view without the casts of its literals
+	UntypedRegLiterals bool
+	// ReduceLiteralNames compares a literal holding an object name as PostgreSQL writes a reg*
+	// constant back, as it may be one written without its cast
+	ReduceLiteralNames bool
+}
+
+// NoOpCastFunc reports whether a cast of a column is one that PostgreSQL drops, as the column
+// already has the type
+type NoOpCastFunc func(col *ColName, t *ConvertType) bool
+
+func (o ComparisonOptions) buffer() nodeBuffer {
+	return nodeBuffer{comparisonKey: true, foldQuoted: o.FoldQuoted, dropQualifiers: o.DropQualifiers, omittedSchemas: o.OmittedSchemas, omittedTypeSchemas: o.OmittedTypeSchemas, dropSchemas: o.DropSchemas, unknownTypesCaseSensitive: o.UnknownTypesCaseSensitive, noOpCast: o.NoOpCast, untypedRegLiterals: o.UntypedRegLiterals, reduceLiteralNames: o.ReduceLiteralNames}
+}
+
+// ComparisonKey is String for comparing PostgreSQL expressions: keywords, type names, string
+// literals and unquoted identifiers compare case-insensitively, while quoted identifiers keep their
+// case unless opts.FoldQuoted is set.
+func ComparisonKey(node SQLNode, opts ComparisonOptions) string {
+	key, _ := comparisonKey(node, opts.buffer())
+	return key
+}
+
+// SameForComparison reports whether two PostgreSQL expressions have the same ComparisonKey and
+// their string literals differ in case only where the case is significant on both sides.
+func SameForComparison(a, b SQLNode, opts ComparisonOptions) bool {
+	return sameForComparison(a, b, opts.buffer())
+}
+
+func sameForComparison(a, b SQLNode, buf nodeBuffer) bool {
+	opts := ComparisonOptions{UnknownTypesCaseSensitive: buf.unknownTypesCaseSensitive}
+	keyA, literalsA := comparisonKey(a, buf)
+	keyB, literalsB := comparisonKey(b, buf)
+	if keyA != keyB || len(literalsA) != len(literalsB) {
+		return false
+	}
+	for i, literalA := range literalsA {
+		literalB := literalsB[i]
+		if literalA.value != literalB.value &&
+			isLiteralCaseSignificant(literalA, opts.UnknownTypesCaseSensitive) &&
+			isLiteralCaseSignificant(literalB, opts.UnknownTypesCaseSensitive) {
+			return false
+		}
+	}
+	return true
+}
+
+func comparisonKey(node SQLNode, buf nodeBuffer) (string, []keyLiteral) {
+	node.Format(&buf)
+	key := protectedPlaceholder.ReplaceAllStringFunc(strings.ToLower(buf.String()), func(m string) string {
+		i, _ := strconv.Atoi(m[1 : len(m)-1])
+		return buf.protected[i]
+	})
+	return key, buf.literals
+}
+
+func (buf *nodeBuffer) writeIdentKey(n Ident) {
+	name := n.Name
+	if !n.Quoted || buf.foldQuoted {
+		name = FoldASCII(name)
+	}
+	buf.writeProtected(name)
+}
+
+// StringWithoutSchemas is String for comparison, without omittedSchemas in table and function names
+// and without the casts of columns that noOpCast reports
+func StringWithoutSchemas(node SQLNode, noOpCast NoOpCastFunc, omittedSchemas ...string) string {
+	buf := nodeBuffer{omittedSchemas: omittedSchemas, noOpCast: noOpCast}
+	node.Format(&buf)
+	return buf.String()
+}
+
+// PostgresFoldedStringWithoutSchemas is PostgresFoldedString for comparison, without any schema in
+// table and function names and without the casts of columns that noOpCast reports
+func PostgresFoldedStringWithoutSchemas(node SQLNode, noOpCast NoOpCastFunc) string {
+	buf := nodeBuffer{postgresQuotes: true, foldUnquoted: true, dropSchemas: true, noOpCast: noOpCast}
+	node.Format(&buf)
+	return buf.String()
+}
+
+// PostgresFoldedString is PostgresString with unquoted identifiers in lowercase, which is how
+// PostgreSQL reads and writes them back, and without omittedSchemas in table and function names
+func PostgresFoldedString(node SQLNode, omittedSchemas ...string) string {
+	buf := nodeBuffer{postgresQuotes: true, foldUnquoted: true, omittedSchemas: omittedSchemas}
+	node.Format(&buf)
+	return buf.String()
+}
+
 // Statement represents a statement.
 type Statement interface {
 	iStatement()
@@ -102,6 +474,7 @@ func (*If) iStatement()              {}
 func (*DDL) iStatement()             {}
 func (*Show) iStatement()            {}
 func (*Use) iStatement()             {}
+func (*Pragma) iStatement()          {}
 func (*Begin) iStatement()           {}
 func (*Commit) iStatement()          {}
 func (*Rollback) iStatement()        {}
@@ -347,7 +720,7 @@ type CommonTableExpr struct {
 
 // Format formats the node.
 func (node *CommonTableExpr) Format(buf *nodeBuffer) {
-	buf.Printf("%v AS (%v)", node.Name, node.Definition)
+	buf.Printf("%v%v AS (%v)", node.Name, node.Columns, node.Definition)
 }
 
 // Stream represents a SELECT statement.
@@ -536,6 +909,7 @@ type DDL struct {
 	Policy        *Policy
 	View          *View
 	Trigger       *Trigger
+	Event         *Event
 	Function      *Function
 	Type          *Type
 	Domain        *Domain
@@ -543,6 +917,7 @@ type DDL struct {
 	Extension     *Extension
 	Schema        *Schema
 	Grant         *Grant
+	OwnerRole     Ident // for SetTableOwner (ALTER TABLE ... OWNER TO)
 }
 
 // PartitionOfSpec represents PostgreSQL CREATE TABLE ... PARTITION OF syntax
@@ -577,6 +952,7 @@ const (
 	CreatePolicy
 	CreateTable
 	CreateTrigger
+	CreateEvent
 	CreateType
 	CreateView
 	CreateSchema
@@ -586,6 +962,11 @@ const (
 	DropIndex
 	DropExtension
 	DropPolicy
+	EnableRowLevelSecurity
+	DisableRowLevelSecurity
+	ForceRowLevelSecurity
+	NoForceRowLevelSecurity
+	SetTableOwner
 )
 
 // View types
@@ -741,6 +1122,15 @@ func (ts *TableSpec) Format(buf *nodeBuffer) {
 	for _, idx := range ts.Indexes {
 		buf.Printf(",\n\t%v", idx)
 	}
+	for _, ck := range ts.Checks {
+		buf.Printf(",\n\t%v", ck)
+	}
+	for _, fk := range ts.ForeignKeys {
+		buf.Printf(",\n\t%v", fk)
+	}
+	for _, ex := range ts.Exclusions {
+		buf.Printf(",\n\t%v", ex)
+	}
 
 	var kvOptions strings.Builder
 	var sqliteOpts []string
@@ -836,6 +1226,10 @@ type ColumnType struct {
 	// TypeIdent stores the original identifier with quote information for custom types (e.g., domains).
 	// When TypeIdent is set (i.e., not zero value), use TypeIdent.Quoted to determine quoting.
 	TypeIdent Ident
+	// TypeModifier holds a type modifier that is not a list of numbers and so
+	// cannot be carried by Length and Scale, such as the PostGIS
+	// geometry(Point,4326). It is the text between the parentheses.
+	TypeModifier string
 
 	// Generic field options.
 	NotNull             *BoolVal
@@ -866,6 +1260,8 @@ type ColumnType struct {
 
 	// Enum values
 	EnumValues []string
+	// EnumBackslashEscapes tells whether a backslash in EnumValues is written escaped, as in MySQL
+	EnumBackslashEscapes bool
 
 	// Key specification
 	KeyOpt ColumnKeyOption
@@ -905,6 +1301,20 @@ type CheckDefinition struct {
 	NoInherit         BoolVal
 }
 
+// Format formats the node.
+func (cd *CheckDefinition) Format(buf *nodeBuffer) {
+	if !cd.ConstraintName.IsEmpty() {
+		buf.Printf("constraint %v ", cd.ConstraintName)
+	}
+	buf.Printf("check (%v)", cd.Where.Expr)
+	if bool(cd.NoInherit) {
+		buf.Printf(" no inherit")
+	}
+	if cd.NotForReplication {
+		buf.Printf(" not for replication")
+	}
+}
+
 type ExclusionPair struct {
 	Expression Expr
 	Operator   string
@@ -917,11 +1327,35 @@ type ExclusionDefinition struct {
 	Where          *Where
 }
 
+// Format formats the node.
+func (ed *ExclusionDefinition) Format(buf *nodeBuffer) {
+	if !ed.ConstraintName.IsEmpty() {
+		buf.Printf("constraint %v ", ed.ConstraintName)
+	}
+	buf.Printf("exclude")
+	if !ed.IndexType.IsEmpty() {
+		buf.Printf(" using %v", ed.IndexType)
+	}
+	buf.Printf(" (")
+	for i, ex := range ed.Exclusions {
+		if i > 0 {
+			buf.Printf(", ")
+		}
+		buf.Printf("%v with %s", ex.Expression, ex.Operator)
+	}
+	buf.Printf(")")
+	if ed.Where != nil && ed.Where.Expr != nil {
+		buf.Printf(" where (%v)", ed.Where.Expr)
+	}
+}
+
 // Format returns a canonical string representation of the type and all relevant options
 func (ct *ColumnType) Format(buf *nodeBuffer) {
 	buf.Printf("%s", ct.Type)
 
-	if ct.Length != nil && ct.Scale != nil {
+	if ct.TypeModifier != "" {
+		buf.Printf("(%s)", ct.TypeModifier)
+	} else if ct.Length != nil && ct.Scale != nil {
 		buf.Printf("(%v,%v)", ct.Length, ct.Scale)
 
 	} else if ct.Length != nil {
@@ -931,7 +1365,7 @@ func (ct *ColumnType) Format(buf *nodeBuffer) {
 	if ct.EnumValues != nil {
 		quotedValues := make([]string, len(ct.EnumValues))
 		for i, v := range ct.EnumValues {
-			quotedValues[i] = "'" + v + "'"
+			quotedValues[i] = QuoteString(v, ct.EnumBackslashEscapes)
 		}
 		buf.Printf("(%s)", strings.Join(quotedValues, ", "))
 	}
@@ -974,6 +1408,35 @@ func (ct *ColumnType) Format(buf *nodeBuffer) {
 	if ct.Check != nil {
 		buf.Printf(" %s %s", keywordStrings[CHECK], String(&ct.Check.Where))
 	}
+	if !ct.References.Name.IsEmpty() {
+		buf.Printf(" references %v", ct.References)
+		if len(ct.ReferenceNames) > 0 {
+			formatFKColumnList(buf, ct.ReferenceNames, false)
+		}
+		if !ct.ReferenceMatch.IsEmpty() {
+			buf.Printf(" %s", ct.ReferenceMatch.Name)
+		}
+		if !ct.ReferenceOnDelete.IsEmpty() {
+			buf.Printf(" on delete %s", ct.ReferenceOnDelete.Name)
+		}
+		if !ct.ReferenceOnUpdate.IsEmpty() {
+			buf.Printf(" on update %s", ct.ReferenceOnUpdate.Name)
+		}
+		if ct.ReferenceDeferrable != nil {
+			if bool(*ct.ReferenceDeferrable) {
+				buf.Printf(" deferrable")
+			} else {
+				buf.Printf(" not deferrable")
+			}
+		}
+		if ct.ReferenceInitDeferred != nil {
+			if bool(*ct.ReferenceInitDeferred) {
+				buf.Printf(" initially deferred")
+			} else {
+				buf.Printf(" initially immediate")
+			}
+		}
+	}
 	if ct.KeyOpt == colKeyPrimary {
 		buf.Printf(" %s %s", keywordStrings[PRIMARY], keywordStrings[KEY])
 	}
@@ -995,6 +1458,8 @@ func (ct *ColumnType) Format(buf *nodeBuffer) {
 type IndexDefinition struct {
 	Info              *IndexInfo
 	Columns           []IndexColumn
+	NullsNotDistinct  bool    // for PostgreSQL 15+ UNIQUE constraints
+	Included          []Ident // for PostgreSQL covering UNIQUE/PRIMARY KEY constraints
 	Options           []*IndexOption
 	Partition         *IndexPartition
 	ConstraintOptions *ConstraintOptions
@@ -1002,7 +1467,11 @@ type IndexDefinition struct {
 
 // Format formats the node.
 func (idx *IndexDefinition) Format(buf *nodeBuffer) {
-	buf.Printf("%v (", idx.Info)
+	buf.Printf("%v", idx.Info)
+	if idx.NullsNotDistinct {
+		buf.Printf(" nulls not distinct")
+	}
+	buf.Printf(" (")
 	for i, col := range idx.Columns {
 		if i != 0 {
 			buf.Printf(", %v", col.Column)
@@ -1014,6 +1483,17 @@ func (idx *IndexDefinition) Format(buf *nodeBuffer) {
 		}
 	}
 	buf.Printf(")")
+
+	if len(idx.Included) > 0 {
+		buf.Printf(" include (")
+		for i, included := range idx.Included {
+			if i != 0 {
+				buf.Printf(", ")
+			}
+			buf.Printf("%v", included)
+		}
+		buf.Printf(")")
+	}
 
 	for _, opt := range idx.Options {
 		buf.Printf(" %s", opt.Name)
@@ -1140,6 +1620,56 @@ type ForeignKeyDefinition struct {
 	Period            bool // For PostgreSQL 18+ temporal FOREIGN KEY constraints (PERIOD on last column)
 }
 
+// Format formats the node.
+func (fk *ForeignKeyDefinition) Format(buf *nodeBuffer) {
+	if !fk.ConstraintName.IsEmpty() {
+		buf.Printf("constraint %v ", fk.ConstraintName)
+	}
+	buf.Printf("foreign key")
+	if !fk.IndexName.IsEmpty() {
+		buf.Printf(" %v", fk.IndexName)
+	}
+	formatFKColumnList(buf, fk.IndexColumns, fk.Period)
+	buf.Printf(" references %v", fk.ReferenceName)
+	formatFKColumnList(buf, fk.ReferenceColumns, fk.Period)
+	// Match / OnDelete / OnUpdate are fixed SQL keyword sequences (e.g.
+	// "MATCH FULL", "SET NULL"), not user identifiers, so emit Name directly
+	// to avoid Ident.Format quoting space-containing values.
+	if !fk.Match.IsEmpty() {
+		buf.Printf(" %s", fk.Match.Name)
+	}
+	if !fk.OnDelete.IsEmpty() {
+		buf.Printf(" on delete %s", fk.OnDelete.Name)
+	}
+	if !fk.OnUpdate.IsEmpty() {
+		buf.Printf(" on update %s", fk.OnUpdate.Name)
+	}
+	if fk.NotForReplication {
+		buf.Printf(" not for replication")
+	}
+	if fk.ConstraintOptions != nil && fk.ConstraintOptions.Deferrable {
+		buf.Printf(" deferrable")
+		if fk.ConstraintOptions.InitiallyDeferred {
+			buf.Printf(" initially deferred")
+		}
+	}
+}
+
+func formatFKColumnList(buf *nodeBuffer, cols []Ident, period bool) {
+	buf.Printf(" (")
+	for i, col := range cols {
+		if i > 0 {
+			buf.Printf(", ")
+		}
+		if period && i == len(cols)-1 {
+			buf.Printf("period %v", col)
+		} else {
+			buf.Printf("%v", col)
+		}
+	}
+	buf.Printf(")")
+}
+
 type Policy struct {
 	Name       Ident
 	Permissive Permissive
@@ -1158,12 +1688,13 @@ type Schema struct {
 }
 
 type Grant struct {
-	IsGrant         bool     // true for GRANT, false for REVOKE
-	Privileges      []string // e.g., ["SELECT", "INSERT", "UPDATE"]
+	IsGrant         bool        // true for GRANT, false for REVOKE
+	Privileges      []Privilege // e.g., ["SELECT", "INSERT", "UPDATE"]
 	TableName       TableName
 	Grantees        []string
-	WithGrantOption bool // Not supported - parser will error if WITH GRANT OPTION is used
-	CascadeOption   bool // Not supported - parser will error if CASCADE/RESTRICT is used
+	ObjectType      string // "" or "TABLE" for tables, "SEQUENCE" for sequences
+	WithGrantOption bool   // true for GRANT ... WITH GRANT OPTION
+	CascadeOption   bool   // true for REVOKE ... CASCADE (rejected downstream; not yet supported)
 }
 
 type Permissive string
@@ -1240,6 +1771,17 @@ func (node *Use) Format(buf *nodeBuffer) {
 	} else {
 		buf.Printf("use")
 	}
+}
+
+// Pragma represents a PRAGMA statement. sqldef does not manage pragmas; the node
+// exists so PRAGMA lines in a schema export can be parsed and then ignored.
+type Pragma struct {
+	Name Ident
+}
+
+// Format formats the node.
+func (node *Pragma) Format(buf *nodeBuffer) {
+	buf.Printf("pragma %v", node.Name)
 }
 
 // Begin represents a Begin statement.
@@ -1328,13 +1870,37 @@ type TriggerEvent struct {
 	Columns Columns // For UPDATE OF col1, col2 - nil for INSERT/DELETE/plain UPDATE
 }
 
+// TriggerTransitionTables holds the names of PostgreSQL's REFERENCING OLD TABLE / NEW TABLE clause.
+// An empty Ident means the transition table is not declared.
+type TriggerTransitionTables struct {
+	Old Ident
+	New Ident
+}
+
 type Trigger struct {
-	Name      *ColName
-	TableName TableName
-	Time      string
-	Event     []TriggerEvent
-	When      Expr
-	Body      []Statement
+	Name              *ColName
+	TableName         TableName
+	Time              string
+	Event             []TriggerEvent
+	TransitionTables  TriggerTransitionTables
+	ForEach           string // "ROW", "STATEMENT", or "" when the FOR EACH clause is omitted (PostgreSQL defaults to STATEMENT)
+	When              Expr
+	Body              []Statement
+	Constraint        bool               // true for PostgreSQL's CREATE CONSTRAINT TRIGGER
+	ConstraintOptions *ConstraintOptions // Deferrable/InitiallyDeferred; nil unless Constraint is true
+}
+
+// Event represents a MySQL CREATE EVENT statement.
+// MySQL events are scheduled tasks that execute SQL statements at specified intervals or times.
+type Event struct {
+	Name         *ColName
+	IfNotExists  bool
+	Definer      string      // MySQL DEFINER clause (e.g., "'user'@'host'" or "CURRENT_USER")
+	Schedule     string      // Raw schedule clause (e.g., "EVERY 1 DAY" or "AT '2024-01-01'")
+	OnCompletion string      // "PRESERVE", "NOT PRESERVE", or ""
+	Status       string      // "ENABLE", "DISABLE", "DISABLE ON REPLICA", "DISABLE ON SLAVE", or ""
+	Comment      string      // empty if not specified
+	Body         []Statement // Reuses trigger_statements grammar
 }
 
 // TriggerFuncExec represents PostgreSQL's EXECUTE FUNCTION/PROCEDURE in triggers
@@ -1523,24 +2089,33 @@ type AliasedTableExpr struct {
 	As         Ident
 	Columns    Columns
 	TableHints []string
-	IndexHints *IndexHints
+	IndexHints []*IndexHint
+	Lateral    bool
+	// WithOrdinality is PostgreSQL's WITH ORDINALITY on a function in FROM
+	WithOrdinality bool
 }
 
 // Format formats the node.
 func (node *AliasedTableExpr) Format(buf *nodeBuffer) {
+	if node.Lateral {
+		buf.Printf("lateral ")
+	}
 	buf.Printf("%v%v", node.Expr, node.Partitions)
+	if node.WithOrdinality {
+		buf.Printf(" with ordinality")
+	}
 	if !node.As.IsEmpty() {
 		buf.Printf(" as %v", node.As)
 		if len(node.Columns) > 0 {
-			buf.Printf("(%v)", node.Columns)
+			buf.Printf("%v", node.Columns)
 		}
 	}
 	if len(node.TableHints) != 0 {
 		buf.Printf(" with(%s)", strings.Join(node.TableHints, ", "))
 	}
-	if node.IndexHints != nil {
+	for _, hint := range node.IndexHints {
 		// Hint node provides the space padding.
-		buf.Printf("%v", node.IndexHints)
+		buf.Printf("%v", hint)
 	}
 }
 
@@ -1621,7 +2196,7 @@ func (node TableName) Format(buf *nodeBuffer) {
 	if node.IsEmpty() {
 		return
 	}
-	if !node.Schema.IsEmpty() {
+	if !node.Schema.IsEmpty() && !buf.omitsSchema(node.Schema) {
 		buf.Printf("%v.", node.Schema)
 	}
 	buf.Printf("%v", node.Name)
@@ -1719,9 +2294,10 @@ func (node *JoinTableExpr) Format(buf *nodeBuffer) {
 	buf.Printf("%v %s %v%v", node.LeftExpr, node.Join, node.RightExpr, node.Condition)
 }
 
-// IndexHints represents a list of index hints.
-type IndexHints struct {
+// IndexHint represents an index hint.
+type IndexHint struct {
 	Type    string
+	For     string
 	Indexes []Ident
 }
 
@@ -1733,12 +2309,13 @@ const (
 )
 
 // Format formats the node.
-func (node *IndexHints) Format(buf *nodeBuffer) {
-	buf.Printf(" %sindex ", node.Type)
-	prefix := "("
-	for _, n := range node.Indexes {
-		buf.Printf("%s%v", prefix, n)
-		prefix = ", "
+func (node *IndexHint) Format(buf *nodeBuffer) {
+	buf.Printf(" %sindex %s(", node.Type, node.For)
+	for i, n := range node.Indexes {
+		if i > 0 {
+			buf.Printf(", ")
+		}
+		buf.Printf("%v", n)
 	}
 	buf.Printf(")")
 }
@@ -1780,6 +2357,7 @@ type Expr interface {
 
 func (*AndExpr) iExpr()             {}
 func (*OrExpr) iExpr()              {}
+func (*ConcatExpr) iExpr()          {}
 func (*NotExpr) iExpr()             {}
 func (*ParenExpr) iExpr()           {}
 func (*ComparisonExpr) iExpr()      {}
@@ -1799,6 +2377,7 @@ func (*UnaryExpr) iExpr()           {}
 func (*IntervalExpr) iExpr()        {}
 func (*TypedLiteral) iExpr()        {}
 func (*CollateExpr) iExpr()         {}
+func (*AtTimeZoneExpr) iExpr()      {}
 func (*FuncExpr) iExpr()            {}
 func (*CaseExpr) iExpr()            {}
 func (*ValuesFuncExpr) iExpr()      {}
@@ -1850,6 +2429,16 @@ type OrExpr struct {
 // Format formats the node.
 func (node *OrExpr) Format(buf *nodeBuffer) {
 	buf.Printf("%v or %v", node.Left, node.Right)
+}
+
+// ConcatExpr represents a PostgreSQL string concatenation: A || B.
+type ConcatExpr struct {
+	Left, Right Expr
+}
+
+// Format formats the node.
+func (node *ConcatExpr) Format(buf *nodeBuffer) {
+	buf.Printf("%v || %v", node.Left, node.Right)
 }
 
 // NotExpr represents a NOT expression.
@@ -1908,6 +2497,16 @@ const (
 	OverlapsStr          = "overlaps"
 )
 
+// NeedsAnyAllParens reports whether the right operand of an ALL/ANY/SOME comparison has
+// to be wrapped in parentheses. ParenExpr and Subquery already print their own.
+func NeedsAnyAllParens(right Expr) bool {
+	switch right.(type) {
+	case *ParenExpr, *Subquery:
+		return false
+	}
+	return true
+}
+
 // Format formats the node.
 func (node *ComparisonExpr) Format(buf *nodeBuffer) {
 	buf.Printf("%v %s ", node.Left, node.Operator)
@@ -1917,17 +2516,8 @@ func (node *ComparisonExpr) Format(buf *nodeBuffer) {
 		buf.Printf("ANY ")
 	}
 
-	// For ALL/ANY/SOME, wrap the right expression in parentheses if it's not already a ParenExpr or Subquery
-	if node.All || node.Any {
-		if _, isParenExpr := node.Right.(*ParenExpr); !isParenExpr {
-			if _, isSubquery := node.Right.(*Subquery); !isSubquery {
-				buf.Printf("(%v)", node.Right)
-			} else {
-				buf.Printf("%v", node.Right)
-			}
-		} else {
-			buf.Printf("%v", node.Right)
-		}
+	if (node.All || node.Any) && NeedsAnyAllParens(node.Right) {
+		buf.Printf("(%v)", node.Right)
 	} else {
 		buf.Printf("%v", node.Right)
 	}
@@ -2012,6 +2602,12 @@ const (
 type SQLVal struct {
 	Type ValType
 	Val  string
+	// DroppedCast is the cast that the parser dropped from a string literal ('x'::text), kept
+	// for the default column name and comparison key, which depend on it
+	DroppedCast *ConvertType
+	// BackslashEscapes writes a string with MySQL's backslash escapes. The other databases take a
+	// backslash in a string literally.
+	BackslashEscapes bool
 }
 
 // NewStrVal builds a new StrVal.
@@ -2019,9 +2615,170 @@ func NewStrVal(in string) *SQLVal {
 	return &SQLVal{Type: StrVal, Val: in}
 }
 
+// postgresTypeAliases maps the internal names of PostgreSQL's built-in types to the names it writes
+var postgresTypeAliases = map[string]string{
+	"int2":        "smallint",
+	"int4":        "integer",
+	"int8":        "bigint",
+	"float4":      "real",
+	"float8":      "double precision",
+	"bool":        "boolean",
+	"varbit":      "bit varying",
+	"timestamptz": "timestamp with time zone",
+	"timetz":      "time with time zone",
+}
+
+// QuoteString writes a string as an SQL literal. Where backslashes are escape characters, as in
+// MySQL, it escapes them and the characters a client may not pass through, such as NUL and newlines.
+func QuoteString(s string, backslashEscapes bool) string {
+	if !backslashEscapes {
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	var b strings.Builder
+	b.WriteByte('\'')
+	for i, part := range strings.Split(s, "'") {
+		if i > 0 {
+			b.WriteString("''")
+		}
+		writeBackslashEscaped(&b, part)
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// writeBackslashEscaped writes a string with backslash escapes for the characters that need them
+func writeBackslashEscaped(w interface {
+	WriteByte(byte) error
+	WriteRune(rune) (int, error)
+}, s string) {
+	for _, ch := range s {
+		if encodedChar := sqlEncodeMap[byte(ch)]; ch > 0xff || encodedChar == dontEscape {
+			w.WriteRune(ch)
+		} else {
+			w.WriteByte('\\')
+			w.WriteByte(encodedChar)
+		}
+	}
+}
+
+// PostgresTypeNameNeedsQuotes reports whether PostgreSQL writes a type name quoted: a name that is
+// not a lowercase identifier, a reserved word, or a keyword that names another type unquoted
+func PostgresTypeNameNeedsQuotes(name string) bool {
+	switch name {
+	case "bit", "char", "character", "current_schema":
+		return true
+	}
+	return !needsNoQuotes(name) || IsPostgresReservedKeyword(name) || IsPostgresValueKeyword(name)
+}
+
+// QuotePostgresIdent quotes a PostgreSQL identifier
+func QuotePostgresIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// PostgresTypeName returns the name PostgreSQL writes for a type named by its internal name, such
+// as integer for int4
+func PostgresTypeName(name string) string {
+	if canonical, ok := postgresTypeAliases[name]; ok {
+		return canonical
+	}
+	return name
+}
+
+// postgresFloatTypeName returns the type PostgreSQL makes of float(p): real up to 24 bits of
+// precision, and double precision above
+func postgresFloatTypeName(precision string) string {
+	if p, err := strconv.Atoi(precision); err == nil && p <= 24 {
+		return "real"
+	}
+	return "double precision"
+}
+
+// NewStringCast returns a cast of a string literal as the parser reads 'x'::t: a cast whose
+// literal normalization folds, or else the literal holding its cast
+func NewStringCast(val *SQLVal, t *ConvertType) Expr {
+	if isFoldableValueCast(t) {
+		return &CastExpr{Expr: val, Type: t}
+	}
+	cast := *val
+	cast.DroppedCast = t
+	return &cast
+}
+
+// isFoldableValueCast reports whether a value-context string cast should be kept
+// (as a CastExpr) so normalize can fold it to match PostgreSQL's read-back. Only
+// numeric/money/interval/boolean need this; dropping the rest preserves historical behavior.
+func isFoldableValueCast(t *ConvertType) bool {
+	return t != nil && IsFoldableValueCastTypeName(strings.ToLower(t.Type))
+}
+
+// IsFoldableValueCastTypeName matches the scalar types whose typed-literal and read-back cast
+// spellings converge. Array ("numeric[]") and time types are excluded.
+func IsFoldableValueCastTypeName(typeName string) bool {
+	switch PostgresTypeName(typeName) {
+	case "numeric", "decimal", "real", "double precision",
+		"integer", "int", "bigint", "smallint",
+		"money", "smallmoney", "interval", "boolean":
+		return true
+	}
+	return false
+}
+
 // NewIntVal builds a new IntVal.
 func NewIntVal(in string) *SQLVal {
 	return &SQLVal{Type: IntVal, Val: in}
+}
+
+// typeWithModifier puts a parenthesised type modifier on a column type. A modifier that is only
+// numbers goes into Length and Scale, and only one that holds an identifier, such as the PostGIS
+// geometry(Point,4326), is kept verbatim in TypeModifier. That is what the pgquery parser does,
+// and the two have to agree: psqldef reads the two schemas it compares with whichever parser
+// accepts each of them, so the same column read by both would otherwise differ, and a column that
+// never changed would be altered to what it already is.
+//
+// Only PostgreSQL spells a modifier this way. MySQL, SQL Server and SQLite reject it, and a
+// grammar shared between them would accept a statement their server does not, so the other modes
+// report the syntax error they reported before this rule existed.
+func typeWithModifier(yylex any, columnType ColumnType, modifier string) (ColumnType, error) {
+	if yylex.(*Tokenizer).mode != ParserModePostgres {
+		return columnType, fmt.Errorf("a type modifier is not supported here: '%s'", modifier)
+	}
+
+	parts := strings.Split(modifier, ",")
+	numbers := make([]*SQLVal, 0, len(parts))
+	for _, part := range parts {
+		if !isAllDigits(part) {
+			numbers = numbers[:0]
+			break
+		}
+		numbers = append(numbers, NewIntVal(part))
+	}
+
+	switch len(numbers) {
+	case 1:
+		columnType.Length = numbers[0]
+	case 2:
+		columnType.Length = numbers[0]
+		columnType.Scale = numbers[1]
+	default:
+		// Anything else keeps its text: an identifier cannot become a number, and dropping a
+		// modifier of three numbers or more, which no type takes, would lose the declaration.
+		columnType.TypeModifier = modifier
+	}
+	return columnType, nil
+}
+
+// isAllDigits reports whether s is a non-empty run of ASCII digits.
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // NewFloatVal builds a new FloatVal.
@@ -2069,15 +2826,32 @@ func NewValArgWithOpt(in string, opt *SQLVal) *SQLVal {
 func (node *SQLVal) Format(buf *nodeBuffer) {
 	switch node.Type {
 	case StrVal:
-		encodeSQLBytes(node.Val, buf)
+		if node.DroppedCast != nil {
+			if buf.untypedRegLiterals && IsRegType(FoldASCII(node.DroppedCast.Type)) {
+				// The literal is written without its cast, but the name in it keeps its case only
+				// where it is quoted
+				buf.literalType = node.DroppedCast.Type
+				encodeSQLBytes(node.Val, node.BackslashEscapes, buf)
+				return
+			}
+			buf.formatCastOperand(literalNode{val: node.Val, backslashEscapes: node.BackslashEscapes}, node.DroppedCast.Type)
+			return
+		}
+		encodeSQLBytes(node.Val, node.BackslashEscapes, buf)
 	case UnicodeStrVal:
 		buf.WriteRune('N')
-		encodeSQLBytes(node.Val, buf)
+		encodeSQLBytes(node.Val, node.BackslashEscapes, buf)
 	case IntVal, FloatVal, HexNum:
 		buf.Printf("%s", node.Val)
 	case HexVal:
 		buf.Printf("X'%s'", node.Val)
 	case BitVal:
+		if buf.comparisonKey {
+			// PostgreSQL stores B'0101' as '0101'::"bit"
+			buf.literalType = "bit"
+			encodeSQLBytes(node.Val, false, buf)
+			return
+		}
 		buf.Printf("B'%s'", node.Val)
 	case ValArg:
 		buf.WriteString(node.Val)
@@ -2088,16 +2862,37 @@ func (node *SQLVal) Format(buf *nodeBuffer) {
 	}
 }
 
-func encodeSQLBytes(val string, buf *nodeBuffer) {
-	buf.WriteByte('\'')
-	for _, ch := range val {
-		if encodedChar := sqlEncodeMap[byte(ch)]; encodedChar == dontEscape {
-			buf.WriteRune(ch)
-		} else {
-			buf.WriteByte('\\')
-			buf.WriteByte(encodedChar)
+// literalNode formats a string literal
+type literalNode struct {
+	val              string
+	backslashEscapes bool
+}
+
+func (node literalNode) Format(buf *nodeBuffer) {
+	encodeSQLBytes(node.val, node.backslashEscapes, buf)
+}
+
+// encodeSQLBytes writes a string literal, with MySQL's backslash escapes or, as the standard
+// writes it, with only the quote doubled
+func encodeSQLBytes(val string, backslashEscapes bool, buf *nodeBuffer) {
+	if buf.comparisonKey {
+		switch typeName := FoldASCII(buf.literalType); {
+		case typeName == "regclass" && !buf.untypedRegLiterals:
+			val = buf.withoutOmittedSchema(val)
+		case buf.reduceLiteralNames && isObjectName(val):
+			// A reg* literal that sqldef wrote untyped is stored as written, and may be read with
+			// the type of what it is compared with
+			val = buf.withoutOmittedSchema(val)
 		}
+		buf.literals = append(buf.literals, keyLiteral{value: val, typeName: buf.literalType})
+		buf.literalType = ""
 	}
+	if !backslashEscapes {
+		buf.WriteString(QuoteString(val, false))
+		return
+	}
+	buf.WriteByte('\'')
+	writeBackslashEscaped(buf, val)
 	buf.WriteByte('\'')
 }
 
@@ -2139,7 +2934,9 @@ type ColName struct {
 
 // Format formats the node.
 func (node *ColName) Format(buf *nodeBuffer) {
-	if !node.Qualifier.IsEmpty() {
+	// pg_get_viewdef() qualifies a column with its table on PostgreSQL 13-15 and wherever it is
+	// ambiguous, however the table's name is written
+	if !node.Qualifier.IsEmpty() && !buf.dropQualifiers {
 		buf.Printf("%v.", node.Qualifier)
 	}
 	buf.Printf("%v", node.Name)
@@ -2252,6 +3049,10 @@ type IntervalExpr struct {
 
 // Format formats the node.
 func (node *IntervalExpr) Format(buf *nodeBuffer) {
+	if node.Unit == "" {
+		buf.Printf("interval %v", node.Expr)
+		return
+	}
 	buf.Printf("interval %v %s", node.Expr, node.Unit)
 }
 
@@ -2263,7 +3064,8 @@ type TypedLiteral struct {
 
 // Format formats the node.
 func (node *TypedLiteral) Format(buf *nodeBuffer) {
-	buf.Printf("%s %v", node.Type, node.Value)
+	buf.Printf("%s ", node.Type)
+	buf.formatCastOperand(node.Value, node.Type)
 }
 
 // CollateExpr represents dynamic collate operator.
@@ -2274,7 +3076,30 @@ type CollateExpr struct {
 
 // Format formats the node.
 func (node *CollateExpr) Format(buf *nodeBuffer) {
+	if buf.comparisonKey {
+		// A collation name is case-sensitive, and the parser keeps it as written
+		buf.Printf("%v collate ", node.Expr)
+		charset := node.Charset
+		if buf.foldQuoted {
+			charset = FoldASCII(charset)
+		}
+		buf.writeProtected(`"` + charset + `"`)
+		return
+	}
 	buf.Printf("%v collate \"%s\"", node.Expr, node.Charset)
+}
+
+// AtTimeZoneExpr represents the "expr AT TIME ZONE zone" operator.
+type AtTimeZoneExpr struct {
+	Expr Expr
+	Zone Expr
+}
+
+// Format formats the node. It self-parenthesizes because AT TIME ZONE is only
+// valid in an a_expr context, yet appears in b_expr contexts (column defaults)
+// and binds looser than a trailing cast; the parens keep it correct everywhere.
+func (node *AtTimeZoneExpr) Format(buf *nodeBuffer) {
+	buf.Printf("(%v at time zone %v)", node.Expr, node.Zone)
 }
 
 // FuncExpr represents a function call that takes SelectExprs.
@@ -2293,16 +3118,28 @@ func (node *FuncExpr) Format(buf *nodeBuffer) {
 	if node.Distinct {
 		distinct = "distinct "
 	}
-	if !node.Qualifier.IsEmpty() {
+	if !node.Qualifier.IsEmpty() && !buf.omitsSchema(node.Qualifier) {
 		buf.Printf("%v.", node.Qualifier)
 	}
-	// Function names should not be back-quoted even
-	// if they match a reserved word. So, print the
-	// name as is.
-	buf.Printf("%s(%s%v)", node.Name.Name, distinct, node.Exprs)
+	formatFuncName(buf, node.Name)
+	// The first argument of a sequence function is a regclass constant
+	if buf.comparisonKey && len(node.Exprs) > 0 {
+		switch FoldASCII(node.Name.Name) {
+		case "nextval", "currval", "setval":
+			if aliased, ok := node.Exprs[0].(*AliasedExpr); ok && isStringLiteral(aliased.Expr) {
+				buf.literalType = "regclass"
+			}
+		}
+	}
+	buf.Printf("(%s%v)", distinct, node.Exprs)
 	if len(node.WithinGroup) > 0 {
-		buf.Printf(" within group(")
-		node.WithinGroup.Format(buf)
+		buf.Printf(" within group (order by ")
+		for i, order := range node.WithinGroup {
+			if i > 0 {
+				buf.Printf(", ")
+			}
+			buf.Printf("%v", order)
+		}
 		buf.Printf(")")
 	}
 	buf.Printf("%v", node.Over)
@@ -2315,10 +3152,8 @@ type FuncCallExpr struct {
 }
 
 func (node *FuncCallExpr) Format(buf *nodeBuffer) {
-	// Function names should not be back-quoted even
-	// if they match a reserved word. So, print the
-	// name as is.
-	buf.Printf("%s(%v)", node.Name.Name, node.Exprs)
+	formatFuncName(buf, node.Name)
+	buf.Printf("(%v)", node.Exprs)
 }
 
 // GroupConcatExpr represents a call to GROUP_CONCAT
@@ -2391,17 +3226,26 @@ func (node *SubstrExpr) Format(buf *nodeBuffer) {
 
 // TrimExpr represents a TRIM expression.
 type TrimExpr struct {
-	TrimChar Expr
-	String   Expr
+	Direction string
+	TrimChar  Expr
+	String    Expr
 }
 
 // Format formats the node.
 func (node *TrimExpr) Format(buf *nodeBuffer) {
-	if node.TrimChar == nil {
+	direction := strings.ToLower(node.Direction)
+	if direction == "" && node.TrimChar == nil {
 		buf.Printf("trim(%v)", node.String)
 		return
 	}
-	buf.Printf("trim(%v from %v)", node.TrimChar, node.String)
+	buf.Printf("trim(")
+	if direction != "" {
+		buf.Printf("%s ", direction)
+	}
+	if node.TrimChar != nil {
+		buf.Printf("%v ", node.TrimChar)
+	}
+	buf.Printf("from %v)", node.String)
 }
 
 // MethodCallExpr represents a SQL Server method call on an expression.
@@ -2412,7 +3256,9 @@ type MethodCallExpr struct {
 }
 
 func (node *MethodCallExpr) Format(buf *nodeBuffer) {
-	buf.Printf("%v.%s(%v)", node.Receiver, node.Name.Name, node.Exprs)
+	buf.Printf("%v.", node.Receiver)
+	formatFuncName(buf, node.Name)
+	buf.Printf("(%v)", node.Exprs)
 }
 
 // ExtractExpr represents EXTRACT(field FROM source)
@@ -2430,10 +3276,36 @@ func (node *ExtractExpr) Format(buf *nodeBuffer) {
 type CastExpr struct {
 	Expr Expr
 	Type *ConvertType
+	// Resolved is set on a cast that resolving the types of the expression found to be one that
+	// PostgreSQL stores, which a comparison keeps
+	Resolved bool
 }
 
 func (node *CastExpr) Format(buf *nodeBuffer) {
-	buf.Printf("%v::%v", node.Expr, node.Type)
+	if col, ok := node.Expr.(*ColName); ok && buf.noOpCast != nil && buf.noOpCast(col, node.Type) {
+		node.Expr.Format(buf)
+		return
+	}
+	// :: binds tighter than any operator, so an operand that normalization took out of its
+	// parentheses needs them back
+	if NeedsParensAsCastOperand(node.Expr) {
+		buf.Printf("(%v)::%v", node.Expr, node.Type)
+		return
+	}
+	buf.formatCastOperand(node.Expr, node.Type.Type)
+	buf.Printf("::%v", node.Type)
+}
+
+// NeedsParensAsCastOperand reports whether an expression has to be parenthesized before ::
+func NeedsParensAsCastOperand(expr Expr) bool {
+	switch e := expr.(type) {
+	case *BinaryExpr, *UnaryExpr, *ComparisonExpr, *AndExpr, *OrExpr, *NotExpr, *ConcatExpr, *IsExpr, *RangeCond, *CollateExpr:
+		return true
+	case *SQLVal:
+		// A negative number is a unary minus, which binds looser than a cast
+		return (e.Type == IntVal || e.Type == FloatVal) && strings.HasPrefix(e.Val, "-")
+	}
+	return false
 }
 
 // Convert types
@@ -2455,7 +3327,9 @@ type ConvertExpr struct {
 func (node *ConvertExpr) Format(buf *nodeBuffer) {
 	switch node.Action {
 	case CastStr:
-		buf.Printf("cast(%v as %v)", node.Expr, node.Type)
+		buf.Printf("cast(")
+		buf.formatCastOperand(node.Expr, node.Type.Type)
+		buf.Printf(" as %v)", node.Type)
 		return
 	case TryCastStr:
 		buf.Printf("try_cast(%v as %v)", node.Expr, node.Type)
@@ -2489,6 +3363,14 @@ type ConvertType struct {
 	Scale    *SQLVal
 	Operator string
 	Charset  string
+	Array    BoolVal
+	// TimeZone holds the timestamp/time timezone modifier for a cast target
+	// (e.g. " with time zone"), emitted after the length so a cast such as
+	// timestamp(0) with time zone round-trips. Empty for other types.
+	TimeZone string
+	// ImplicitLength is set where Length is the 1 that character and bit written as keywords
+	// have without one
+	ImplicitLength bool
 }
 
 // this string is "character set" and this comment is required
@@ -2498,7 +3380,40 @@ const (
 
 // Format formats the node.
 func (node *ConvertType) Format(buf *nodeBuffer) {
-	buf.Printf("%s", node.Type)
+	// A PostgreSQL array cast keeps the [] suffix in Type, but the length and the
+	// timezone modifier belong to the element type, so they have to be emitted
+	// before it: timestamp(0) with time zone[], not timestamp[](0) with time zone.
+	typeName, isArray := strings.CutSuffix(node.Type, "[]")
+	var parts []Ident
+	ok := false
+	if (buf.comparisonKey || buf.dropSchemas) && strings.ContainsAny(typeName, `".`) {
+		parts, ok = SplitPostgresName(typeName)
+	}
+	if ok {
+		// A name of PostgreSQL keeps its case where quoted, and PostgreSQL leaves out the schema
+		// on the search path
+		if len(parts) > 1 && (buf.omitsSchema(parts[0]) || buf.inSchemas(parts[0], buf.omittedTypeSchemas)) {
+			parts = parts[1:]
+		}
+		for i, part := range parts {
+			if i > 0 {
+				buf.WriteByte('.')
+			}
+			switch {
+			case part.Quoted && part.Name == FoldASCII(part.Name) && PostgresTypeNameNeedsQuotes(part.Name):
+				// Such as "bit", which names another type than bit
+				buf.writePostgresQuoted(part.Name)
+			case buf.comparisonKey:
+				buf.writeIdentKey(part)
+			case part.Quoted && part.Name != FoldASCII(part.Name):
+				buf.writePostgresQuoted(part.Name)
+			default:
+				formatPostgresID(buf, FoldASCII(part.Name))
+			}
+		}
+	} else {
+		buf.Printf("%s", typeName)
+	}
 	if node.Length != nil {
 		buf.Printf("(%v", node.Length)
 		if node.Scale != nil {
@@ -2506,8 +3421,17 @@ func (node *ConvertType) Format(buf *nodeBuffer) {
 		}
 		buf.Printf(")")
 	}
+	if node.TimeZone != "" {
+		buf.Printf("%s", node.TimeZone)
+	}
+	if isArray {
+		buf.Printf("[]")
+	}
 	if node.Charset != "" {
 		buf.Printf("%s %s", node.Operator, node.Charset)
+	}
+	if node.Array {
+		buf.Printf(" %s", "array")
 	}
 }
 
@@ -2998,6 +3922,62 @@ func NewIdent(name string, quoted bool) Ident {
 	return Ident{Name: name, Quoted: quoted}
 }
 
+// Privilege is a single privilege of a GRANT or REVOKE statement. Columns is
+// empty for a table-level privilege such as `SELECT`, and holds the column list
+// of a column-level one such as `SELECT (col_a, "Col-B")`.
+//
+// The structured form is what schema comparison works on: a privilege is never
+// parsed back out of its SQL spelling, so String is the only place that knows
+// how the spelling is built.
+type Privilege struct {
+	Name    string // privilege keyword, uppercased by NewPrivilege
+	Columns []Ident
+}
+
+// NewPrivilege creates a Privilege, uppercasing the keyword so that privileges
+// parsed from differently-cased SQL compare equal.
+func NewPrivilege(name string, cols []Ident) Privilege {
+	return Privilege{Name: strings.ToUpper(name), Columns: cols}
+}
+
+// String builds the canonical SQL form of the privilege. Column names are
+// sorted so that the same privilege always compares equal regardless of
+// declaration order.
+func (p Privilege) String() string {
+	if len(p.Columns) == 0 {
+		return p.Name
+	}
+	names := make([]string, len(p.Columns))
+	for i, col := range p.Columns {
+		name := col.Name
+		// Quote only when necessary: a quoted simple lowercase identifier is
+		// semantically identical to its unquoted form in PostgreSQL, so both
+		// normalize to the unquoted spelling.
+		if !isSimpleLowerIdent(name) {
+			name = `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+		}
+		names[i] = name
+	}
+	sort.Strings(names)
+	return p.Name + " (" + strings.Join(names, ", ") + ")"
+}
+
+// isSimpleLowerIdent reports whether name can appear unquoted in DDL output.
+func isSimpleLowerIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r == '_':
+		case i > 0 && (r >= '0' && r <= '9' || r == '$'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // IsEmpty returns true if the name is empty.
 func (n Ident) IsEmpty() bool {
 	return n.Name == ""
@@ -3005,7 +3985,101 @@ func (n Ident) IsEmpty() bool {
 
 // Format formats the node for SQL generation.
 func (n Ident) Format(buf *nodeBuffer) {
+	if buf.comparisonKey {
+		buf.writeIdentKey(n)
+		return
+	}
+	if buf.postgresQuotes && n.Quoted {
+		buf.writePostgresQuoted(n.Name)
+		return
+	}
+	if buf.foldUnquoted {
+		formatPostgresID(buf, FoldASCII(n.Name))
+		return
+	}
+	if buf.postgresQuotes {
+		formatPostgresID(buf, n.Name)
+		return
+	}
 	formatID(buf, n.Name)
+}
+
+// postgresReservedKeywords are the keywords that PostgreSQL does not take as a table or column name
+// unless quoted: the reserved ones and those that can name only a type or function. The ones that
+// call a function without parentheses, such as current_user, are left out, as the parser reads
+// them as names.
+var postgresReservedKeywords = func() map[string]bool {
+	words := map[string]bool{}
+	for _, word := range []string{
+		"all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+		"binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
+		"constraint", "create", "cross", "default", "deferrable", "desc", "distinct", "do", "else",
+		"end", "except", "false", "fetch", "for", "foreign", "freeze", "from", "full", "grant", "group",
+		"having", "ilike", "in", "initially", "inner", "intersect", "into", "is", "isnull", "join",
+		"lateral", "leading", "left", "like", "limit", "natural", "not", "notnull", "null", "offset",
+		"on", "only", "or", "order", "outer", "overlaps", "placing", "primary", "references",
+		"returning", "right", "select", "similar", "some", "symmetric", "table", "tablesample", "then",
+		"to", "trailing", "true", "union", "unique", "using", "variadic", "verbose", "when", "where",
+		"window", "with",
+	} {
+		words[word] = true
+	}
+	return words
+}()
+
+// IsPostgresValueKeyword reports whether PostgreSQL reads an unquoted name as a call of a function
+// without parentheses, such as current_user, which the parser reads as a column name
+func IsPostgresValueKeyword(name string) bool {
+	switch name {
+	case "current_catalog", "current_date", "current_role", "current_time", "current_timestamp",
+		"current_user", "localtime", "localtimestamp", "session_user", "system_user", "user":
+		return true
+	}
+	return false
+}
+
+// IsPostgresReservedKeyword reports whether PostgreSQL reads an unquoted name as a keyword where a
+// table or column name is expected
+func IsPostgresReservedKeyword(name string) bool {
+	return postgresReservedKeywords[name]
+}
+
+// formatPostgresID writes an unquoted identifier as is if PostgreSQL reads it so, and quotes it
+// otherwise, where formatID would quote it in MySQL's style
+func formatPostgresID(buf *nodeBuffer, name string) {
+	if postgresReservedKeywords[name] {
+		buf.writePostgresQuoted(name)
+		return
+	}
+	for i, c := range name {
+		if !(isNameStart(c) || i > 0 && (c == '$' || isAsciiDigit(c))) {
+			buf.writePostgresQuoted(name)
+			return
+		}
+	}
+	buf.WriteString(name)
+}
+
+// formatFuncName formats a function name, which is never back-quoted even if it matches a
+// reserved word
+func formatFuncName(buf *nodeBuffer, name Ident) {
+	if buf.comparisonKey {
+		buf.writeIdentKey(name)
+		return
+	}
+	if buf.postgresQuotes && name.Quoted {
+		buf.writePostgresQuoted(name.Name)
+		return
+	}
+	if buf.foldUnquoted {
+		buf.WriteString(FoldASCII(name.Name))
+		return
+	}
+	buf.WriteString(name.Name)
+}
+
+func (buf *nodeBuffer) writePostgresQuoted(name string) {
+	buf.WriteString(QuotePostgresIdent(name))
 }
 
 // equalString performs a case-insensitive compare with str.

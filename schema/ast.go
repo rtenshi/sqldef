@@ -10,6 +10,7 @@ import (
 type (
 	Ident         = database.Ident
 	QualifiedName = database.QualifiedName
+	Privilege     = parser.Privilege
 )
 
 var (
@@ -148,19 +149,40 @@ type AddPolicy struct {
 	policy    Policy
 }
 
+// SetRowLevelSecurity represents PostgreSQL
+// ALTER TABLE ... {ENABLE|DISABLE|FORCE|NO FORCE} ROW LEVEL SECURITY
+type SetRowLevelSecurity struct {
+	statement string
+	tableName QualifiedName
+	force     bool // true: FORCE/NO FORCE, false: ENABLE/DISABLE
+	value     bool
+}
+
+// SetTableOwner represents PostgreSQL ALTER TABLE ... OWNER TO (tables and,
+// via the same syntax, views/materialized views).
+type SetTableOwner struct {
+	ifExists  bool
+	statement string
+	tableName QualifiedName
+	owner     string
+}
+
 type GrantPrivilege struct {
-	statement  string
-	tableName  QualifiedName
-	grantees   []string
-	privileges []string
+	statement       string
+	tableName       QualifiedName
+	grantees        []string
+	privileges      []Privilege
+	withGrantOption bool
+	objectType      string // "TABLE" or "SEQUENCE"
 }
 
 type RevokePrivilege struct {
 	statement     string
 	tableName     QualifiedName
 	grantees      []string
-	privileges    []string
-	cascadeOption bool // CASCADE option for REVOKE
+	privileges    []Privilege
+	cascadeOption bool   // CASCADE option for REVOKE
+	objectType    string // "TABLE" or "SEQUENCE"
 }
 
 // CreatePartitionOf represents a PostgreSQL CREATE TABLE ... PARTITION OF statement
@@ -169,6 +191,7 @@ type CreatePartitionOf struct {
 	tableName   QualifiedName
 	parentTable QualifiedName
 	boundSpec   PartitionBound
+	owner       string // PostgreSQL owner role ("" = not tracked/declared)
 }
 
 // PartitionBound represents the partition bound specification
@@ -194,6 +217,9 @@ type Table struct {
 	options     map[string]string
 	renamedFrom Ident           // Previous table name if renamed via @renamed annotation
 	partition   *TablePartition // Partition definition (MySQL/MariaDB)
+	rlsEnabled  bool            // PostgreSQL ROW LEVEL SECURITY enabled
+	rlsForced   bool            // PostgreSQL ROW LEVEL SECURITY forced
+	owner       string          // PostgreSQL owner role ("" = not tracked/declared)
 }
 
 // TablePartition represents partition information for a table
@@ -211,10 +237,13 @@ type PartitionDefinition struct {
 }
 
 type Column struct {
-	name                       Ident
-	position                   int
-	typeName                   string
-	typeIdent                  Ident // Type name with quote information (for custom types like domains)
+	name      Ident
+	position  int
+	typeName  string
+	typeIdent Ident // Type name with quote information (for custom types like domains)
+	// typeModifier is a type modifier that is not a length, such as the PostGIS
+	// geometry(Point,4326). length and scale cannot represent it.
+	typeModifier               string
 	unsigned                   bool
 	notNull                    *bool
 	autoIncrement              bool
@@ -256,22 +285,49 @@ type Index struct {
 	constraint        bool // for Postgres/MSSQL `ADD CONSTRAINT UNIQUE`
 	async             bool // for Aurora DSQL
 	concurrently      bool // for PostgreSQL
+	nullsNotDistinct  bool // for PostgreSQL 15+ UNIQUE indexes and constraints
 	constraintOptions *ConstraintOptions
 	where             parser.Expr    // for Postgres `Partial Indexes`
-	included          []string       // for MSSQL
+	included          []Ident        // `INCLUDE` columns for Postgres/MSSQL; the key columns for an MSSQL columnstore index
 	clustered         bool           // for MSSQL
 	partition         IndexPartition // for MSSQL
 	options           []IndexOption
 	renamedFrom       Ident // Previous index name if renamed via @renamed annotation
 }
 
+// AccessMethod returns the index access method, e.g. "btree" or "gin". A DDL without a USING
+// clause leaves indexType holding the kind of the index instead, which means the default method.
+func (i Index) AccessMethod() string {
+	indexType := strings.ToLower(i.indexType)
+	switch indexType {
+	case "", "index", "key", "primary key", "unique":
+		return "btree"
+	default:
+		return indexType
+	}
+}
+
 type IndexColumn struct {
 	columnExpr    parser.Expr // never nil as it's always initialized in the parser
 	length        *int
 	direction     string
+	nullsOrdering string // "first" or "last" for NULLS FIRST/LAST
+	collation     string
 	operatorClass string
 
 	withoutOverlaps bool
+}
+
+// NullsOrdering returns the NULLS ordering, resolving the default one implied by the sort
+// direction: PostgreSQL sorts nulls last when ascending and first when descending.
+func (ic IndexColumn) NullsOrdering() string {
+	if ic.nullsOrdering != "" {
+		return strings.ToLower(ic.nullsOrdering)
+	}
+	if ic.direction == DescScr {
+		return "first"
+	}
+	return "last"
 }
 
 // ColumnName returns the column name if this is a simple column reference.
@@ -328,7 +384,7 @@ type Exclusion struct {
 }
 
 type ExclusionPair struct {
-	expression string
+	expression parser.Expr
 	operator   string
 }
 
@@ -357,8 +413,9 @@ type View struct {
 	definition   parser.SelectStatement // never nil
 	indexes      []Index
 	columns      []string
-	withData     bool // true for "WITH DATA"
-	withNoData   bool // true for "WITH NO DATA"
+	withData     bool   // true for "WITH DATA"
+	withNoData   bool   // true for "WITH NO DATA"
+	owner        string // PostgreSQL owner role ("" = not tracked/declared)
 }
 
 // TriggerEvent represents a single trigger event (INSERT, UPDATE, DELETE, or UPDATE OF columns)
@@ -368,24 +425,52 @@ type TriggerEvent struct {
 }
 
 type Trigger struct {
-	statement     string
-	name          QualifiedName
-	tableName     QualifiedName
-	time          string
-	event         []TriggerEvent
-	whenCondition string
-	body          []string
+	statement         string
+	name              QualifiedName
+	tableName         QualifiedName
+	time              string
+	event             []TriggerEvent
+	oldTable          Ident       // REFERENCING OLD TABLE name; empty if not declared
+	newTable          Ident       // REFERENCING NEW TABLE name; empty if not declared
+	forEach           string      // "ROW", "STATEMENT", or "" when the FOR EACH clause is omitted
+	when              parser.Expr // nil when there is no WHEN clause
+	body              []string
+	constraint        bool // true for PostgreSQL's CREATE CONSTRAINT TRIGGER
+	constraintOptions *ConstraintOptions
+}
+
+// Event represents a MySQL scheduled event for schema comparison and DDL generation.
+// Events are compared by schedule, completion, status, comment, and body.
+// Definer is stored but excluded from comparison (MySQL normalizes it in SHOW CREATE EVENT).
+type Event struct {
+	statement    string
+	name         QualifiedName
+	definer      string
+	schedule     string // e.g., "EVERY 1 DAY", "AT '2024-01-01'"
+	onCompletion string // "PRESERVE", "NOT PRESERVE", or ""
+	status       string // "ENABLE", "DISABLE", "DISABLE ON REPLICA", or ""
+	comment      string
+	body         []string
 }
 
 // Function represents a PostgreSQL CREATE FUNCTION statement
 type Function struct {
 	statement  string
 	name       QualifiedName
+	args       []FunctionArg
 	returnType string
 	body       string
 	language   string
 	orReplace  bool
 	options    []string // Additional options like IMMUTABLE, SECURITY DEFINER, SET timezone = 'UTC', etc.
+}
+
+// FunctionArg is the schema-level representation of a function argument.
+// Used by dependency analysis to detect Function -> Type/Domain edges.
+type FunctionArg struct {
+	mode string // "", "IN", "OUT", "INOUT", "VARIADIC" ("" means IN)
+	name Ident
+	typ  string
 }
 
 type Value struct {
@@ -468,15 +553,21 @@ type EnumValue struct {
 
 // TODO: include type information
 type Type struct {
-	name       QualifiedName
-	statement  string
-	enumValues []EnumValue
+	name        QualifiedName
+	statement   string
+	enumValues  []EnumValue
+	renamedFrom Ident // Previous type name if renamed via @renamed annotation
 }
 
 type Domain struct {
-	name         QualifiedName
-	statement    string
-	dataType     string
+	name      QualifiedName
+	statement string
+	dataType  string
+	baseType  string
+	// baseTimezone and baseArray are the time zone and the array of the base type, which
+	// baseType leaves out
+	baseTimezone bool
+	baseArray    bool
 	defaultValue *DefaultDefinition
 	notNull      bool
 	collation    string
@@ -490,6 +581,7 @@ type DomainConstraint struct {
 
 type Generated struct {
 	expr          string
+	exprAST       parser.Expr // preserved for dependency analysis (function calls in the expression)
 	generatedType GeneratedType
 }
 
@@ -543,6 +635,14 @@ func (a *AddPolicy) Statement() string {
 	return a.statement
 }
 
+func (s *SetTableOwner) Statement() string {
+	return s.statement
+}
+
+func (s *SetRowLevelSecurity) Statement() string {
+	return s.statement
+}
+
 func (g *GrantPrivilege) Statement() string {
 	return g.statement
 }
@@ -561,6 +661,10 @@ func (v *View) Statement() string {
 
 func (t *Trigger) Statement() string {
 	return t.statement
+}
+
+func (e *Event) Statement() string {
+	return e.statement
 }
 
 func (f *Function) Statement() string {

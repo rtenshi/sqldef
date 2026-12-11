@@ -27,12 +27,149 @@ func setParseTree(yylex any, stmt Statement) {
   yylex.(*Tokenizer).ParseTree = stmt
 }
 
+// collationNamePart returns a part of a collation name. PostgreSQL keeps it as SQL, so that the
+// generator can resolve it as the quote mode says. The other databases match collation names
+// case-insensitively, so they keep them as written.
+func collationNamePart(yylex any, name Ident) string {
+  if yylex.(*Tokenizer).mode == ParserModePostgres && name.Quoted {
+    return QuotePostgresIdent(name.Name)
+  }
+  return name.Name
+}
+
+// backslashEscapes tells whether a string literal takes MySQL's backslash escapes
+func backslashEscapes(yylex any) bool {
+  return yylex.(*Tokenizer).mode == ParserModeMysql
+}
+
+func newStrVal(yylex any, s string) *SQLVal {
+  return &SQLVal{Type: StrVal, Val: s, BackslashEscapes: backslashEscapes(yylex)}
+}
+
+func newUnicodeStrVal(yylex any, s string) *SQLVal {
+  return &SQLVal{Type: UnicodeStrVal, Val: s, BackslashEscapes: backslashEscapes(yylex)}
+}
+
+// castTypeName returns the type a cast names with an identifier. An alias of a built-in type is
+// resolved to the name PostgreSQL writes, as the keyword spellings of the type are. A quoted name
+// keeps its quotes unless it is a lowercase name that means the same unquoted: not one that needs
+// quotes, nor a keyword such as char or bit that names another type or gives a length.
+func castTypeName(yylex any, name Ident) string {
+  if !name.Quoted {
+    return PostgresTypeName(FoldASCII(name.Name))
+  }
+  if _, ok := postgresTypeAliases[name.Name]; ok {
+    return PostgresTypeName(name.Name)
+  }
+  switch name.Name {
+  case "varchar":
+    return "character varying"
+  case "text", "date", "interval", "numeric", "timestamp", "time", "uuid", "json", "jsonb", "bpchar":
+    return name.Name
+  }
+  if !PostgresTypeNameNeedsQuotes(name.Name) && !IsKeyword(name.Name) {
+    return name.Name
+  }
+  return collationNamePart(yylex, name)
+}
+
+// castTypeWithLength returns a cast type with a length or precision. Like the keyword spellings,
+// it keeps the time zone of timestamptz(p) and timetz(p) after the precision.
+func castTypeWithLength(name string, length *SQLVal) *ConvertType {
+  switch name {
+  case `"bit"`:
+    // PostgreSQL writes the type "bit" with a length as bit(n)
+    name = "bit"
+  case "bpchar":
+    // bpchar(n) is character(n), as the keyword spelling makes it
+    name = "character"
+  }
+  if base, ok := strings.CutSuffix(name, " with time zone"); ok {
+    return &ConvertType{Type: base, Length: length, TimeZone: " with time zone"}
+  }
+  return &ConvertType{Type: name, Length: length}
+}
+
+// qualifiedKeywordType returns the type a keyword names with a schema, such as pg_catalog.char.
+// A built-in type is written as a keyword, and a type of pg_catalog is written without its schema.
+func qualifiedKeywordType(yylex any, schema Ident, t *ConvertType) (*ConvertType, error) {
+  if !IsPgCatalog(schema) {
+    // A type of another schema, such as extensions.vector(3), is named by the keyword as written.
+    // Keywords that the grammar renames or gives a length cannot be named so.
+    name := strings.ToLower(t.Type)
+    switch {
+    case strings.Contains(name, " "), name == "char", name == "character", name == "varchar", name == "real", t.TimeZone != "":
+      return nil, fmt.Errorf("type %s.%s is not supported", schema.Name, t.Type)
+    }
+    qualified := &ConvertType{Type: collationNamePart(yylex, schema) + "." + name, Length: t.Length, Scale: t.Scale}
+    if t.ImplicitLength {
+      qualified.Length = nil
+    }
+    return qualified, nil
+  }
+  switch {
+  case strings.EqualFold(t.Type, "char"):
+    // A qualified name is not a keyword, so pg_catalog.char is the type "char", which takes no length
+    if !t.ImplicitLength {
+      return nil, fmt.Errorf("type \"char\" takes no length")
+    }
+    return &ConvertType{Type: `"char"`}, nil
+  case strings.EqualFold(t.Type, "bit") && t.ImplicitLength:
+    // pg_catalog.bit is the type "bit", which has no length unless one is written, and which
+    // PostgreSQL writes as bit(n) with one
+    return &ConvertType{Type: `"bit"`}, nil
+  }
+  t.Type = PostgresTypeName(strings.ToLower(t.Type))
+  return t, nil
+}
+
+// withImplicitLength gives a cast type the length of character and bit written as keywords
+// without one, which a qualified name of the same type does not have
+func withImplicitLength(t *ConvertType) *ConvertType {
+  t.Length = NewIntVal("1")
+  t.ImplicitLength = true
+  return t
+}
+
+// arrayCastType returns the type of a cast written with [] after it
+func arrayCastType(t *ConvertType, array BoolVal) *ConvertType {
+  if !array {
+    return t
+  }
+  arrayType := *t
+  arrayType.Type += "[]"
+  return &arrayType
+}
+
+// IsPgCatalog reports whether a schema name is pg_catalog, quoted or not
+func IsPgCatalog(schema Ident) bool {
+  if schema.Quoted {
+    return schema.Name == "pg_catalog"
+  }
+  return strings.EqualFold(schema.Name, "pg_catalog")
+}
+
 func setAllowComments(yylex any, allow bool) {
   yylex.(*Tokenizer).AllowComments = allow
 }
 
 func setDDL(yylex any, ddl *DDL) {
   yylex.(*Tokenizer).partialDDL = ddl
+}
+
+// abortParse reports err and stops parsing; an action calls it as `return abortParse(...)`.
+// Tokenizer.Error skips to the end of the statement, so an action that went on would make
+// goyacc report its own "syntax error" there, overwriting err.
+func abortParse(yylex yyLexer, err string) int {
+  yylex.Error(err)
+  return 1
+}
+
+func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, columns Columns, lateral bool) (*AliasedTableExpr, error) {
+  if as.IsEmpty() && columns != nil {
+    return nil, fmt.Errorf("a column alias list requires a table alias")
+  }
+  return &AliasedTableExpr{Expr: expr, WithOrdinality: bool(withOrdinality), As: as, Columns: columns, Lateral: lateral}, nil
 }
 
 %}
@@ -48,6 +185,8 @@ func setDDL(yylex any, ddl *DDL) {
   str                      string
   ident                    Ident
   idents                   []Ident
+  privilege                Privilege
+  privileges               []Privilege
   strs                     []string
   selectExprs              SelectExprs
   selectExpr               SelectExpr
@@ -61,11 +200,13 @@ func setDDL(yylex any, ddl *DDL) {
   tableName                TableName
   tableNames               TableNames
   objectName               ObjectName
-  indexHints               *IndexHints
+  indexHints               []*IndexHint
+  indexHint                *IndexHint
   expr                     Expr
   exprs                    Exprs
   boolVal                  BoolVal
   boolVals                 []BoolVal
+  boolValPtr               *BoolVal
   colTuple                 ColTuple
   values                   Values
   valTuple                 ValTuple
@@ -81,6 +222,7 @@ func setDDL(yylex any, ddl *DDL) {
   setExpr                  *SetExpr
   convertType              *ConvertType
   aliasedTableName         *AliasedTableExpr
+  funcExpr                 *FuncExpr
   TableSpec                *TableSpec
   columnType               ColumnType
   colKeyOpt                ColumnKeyOption
@@ -138,14 +280,15 @@ func setDDL(yylex any, ddl *DDL) {
   tablePartition           *TablePartition
   triggerEvent             TriggerEvent
   triggerEvents            []TriggerEvent
+  transitionTables         TriggerTransitionTables
   distinctClause           *DistinctClause
 }
 
 %token LEX_ERROR
 %left <str> UNION INTERSECT EXCEPT
-%token <str> SELECT STREAM INSERT UPDATE DELETE FROM WHERE GROUP HAVING ORDER LIMIT OFFSET FOR DECLARE TOP
+%token <str> SELECT INSERT UPDATE DELETE FROM WHERE GROUP HAVING ORDER LIMIT OFFSET FOR DECLARE TOP
 %token <str> ALL ANY SOME DISTINCT AS EXISTS ASC DESC INTO DUPLICATE DEFAULT SRID SET LOCK KEYS
-%token <str> ROWID STRICT
+%token <str> ROWID PRAGMA
 %token <str> VALUES LAST_INSERT_ID
 %token <str> NEXT VALUE SHARE MODE
 %token <str> SQL_NO_CACHE SQL_CACHE
@@ -192,10 +335,18 @@ func setDDL(yylex any, ddl *DDL) {
 %left <str> '|'
 %left <str> '&'
 %left <str> SHIFT_LEFT SHIFT_RIGHT
+// PostgreSQL || (string concatenation) binds tighter than comparison and looser
+// than additive, matching PostgreSQL's "any other operator" precedence tier.
+// The rule is declared at the value_expression level (not the expression level)
+// so that comparison operators — which are defined in condition rules over
+// value_expression — naturally take || as a sub-expression. Only the PG-mode
+// lexer emits CONCAT; other modes keep lexing || as OR.
+%left <str> CONCAT
 %left <str> '+' '-'
 %left <str> CUSTOM_OP
 %left <str> '*' '/' DIV '%' MOD
 %left <str> '^'
+%left <str> AT
 %right <str> '~' UNARY
 /* ---------------- Optional COLLATE Resolution ---------------------------------
  * LOWER_THAN_COLLATE is used to resolve shift/reduce conflicts in optional
@@ -213,7 +364,7 @@ func setDDL(yylex any, ddl *DDL) {
  * the parser to prefer shifting WITH/WITHOUT over reducing the empty production
  * in time_zone_opt.                                                              */
 %nonassoc LOWER_THAN_WITH
-%left <str> WITH WITHOUT
+%left <str> WITH WITHOUT STRICT
 /* ---------------- End of Optional Timezone Resolution ------------------------ */
 /* ---------------- Optional IF NOT EXISTS Resolution ---------------------------
  * LOWER_THAN_IF is used to resolve shift/reduce conflicts in optional
@@ -231,7 +382,7 @@ func setDDL(yylex any, ddl *DDL) {
  * shifting ')' over reducing productions marked with %prec LOWER_THAN_RPAREN.
  * This resolves conflicts in:
  * - value: INTEGRAL (vs length_opt: '(' INTEGRAL ')')
- * - expression: condition (vs condition: '(' condition ')')
+ * - expression: condition (vs row_tuple: '(' expression_list ')')
  * - select_expression_list reduction (vs function call completion)            */
 %nonassoc LOWER_THAN_RPAREN
 %left ')'
@@ -256,14 +407,14 @@ func setDDL(yylex any, ddl *DDL) {
 // DDL Tokens
 %token <str> CREATE ALTER DROP RENAME ANALYZE ADD GRANT REVOKE OPTION PRIVILEGES
 %token <str> SCHEMA TABLE INDEX MATERIALIZED VIEW TO IGNORE PRIMARY COLUMN CONSTRAINT REFERENCES SPATIAL FULLTEXT FOREIGN KEY_BLOCK_SIZE POLICY WHILE EXTENSION EXCLUDE DOMAIN
-%right <str> UNIQUE KEY
+%right <str> UNIQUE KEY PG_KEY PG_COMMENT
 %token <str> SHOW DESCRIBE EXPLAIN DATE DATA ESCAPE REPAIR OPTIMIZE TRUNCATE EXEC EXECUTE ENGINE
 %token <str> MAXVALUE PARTITION PARTITIONS REORGANIZE LESS THAN PROCEDURE TRIGGER TYPE RETURN RETURNS FUNCTION RANGE LIST HASH LINEAR COLUMNS
 %token <str> STATUS VARIABLES
 %token <str> RESTRICT CASCADE NO ACTION
 %token <str> PERMISSIVE RESTRICTIVE PUBLIC CURRENT_USER SESSION_USER
 %token <str> PAD_INDEX FILLFACTOR IGNORE_DUP_KEY STATISTICS_NORECOMPUTE STATISTICS_INCREMENTAL ALLOW_ROW_LOCKS ALLOW_PAGE_LOCKS DISTANCE M EUCLIDEAN COSINE
-%token <str> BEFORE AFTER EACH ROW SCROLL CURSOR OPEN CLOSE FETCH PRIOR FIRST LAST DEALLOCATE INSTEAD OF OUTPUT INPUT
+%token <str> BEFORE AFTER EACH ROW STATEMENT SCROLL CURSOR OPEN CLOSE FETCH PRIOR FIRST LAST DEALLOCATE INSTEAD OF OUTPUT INPUT
 %token <str> HANDLER CONTINUE EXIT SQLEXCEPTION SQLWARNING SQLSTATE FOUND
 %token <str> DEFERRABLE INITIALLY IMMEDIATE DEFERRED
 %token <str> PERIOD
@@ -288,12 +439,9 @@ func setDDL(yylex any, ddl *DDL) {
 %token <str> BLOB TINYBLOB MEDIUMBLOB LONGBLOB JSON JSONB ENUM
 %token <str> GEOMETRY POINT LINESTRING POLYGON GEOMETRYCOLLECTION MULTIPOINT MULTILINESTRING MULTIPOLYGON
 %token <str> VECTOR
-%token <str> VARIADIC ARRAY
+%token <str> VARIADIC ARRAY OUT INOUT
 %token <str> NOW GETDATE
 %token <str> BPCHAR
-
-// Operator Class Tokens
-%right <str> TEXT_PATTERN_OPS
 
 // Type Modifiers
 %token <str> NULLX AUTO_INCREMENT AUTO_RANDOM APPROXNUM SIGNED UNSIGNED ZEROFILL ZONE AUTOINCREMENT
@@ -324,8 +472,8 @@ func setDDL(yylex any, ddl *DDL) {
 %token <str> MATCH AGAINST BOOLEAN LANGUAGE PARSER QUERY EXPANSION PARTIAL SIMPLE
 
 // Context-aware WITH tokens
-%token <str> WITH_DATA_OPTION
-%token <str> APPLY
+%token <str> WITH_DATA_OPTION WITH_ORDINALITY
+%token <str> APPLY LATERAL
 
 // MySQL reserved words that are unused by this grammar will map to this token.
 %token <str> UNUSED
@@ -335,7 +483,7 @@ func setDDL(yylex any, ddl *DDL) {
 // PostgreSQL GENERATED AS IDENTITY
 %token <str> GENERATED ALWAYS IDENTITY
 // sequence
-%token <str> SEQUENCE INCREMENT MINVALUE CACHE CYCLE OWNED NONE
+%token <str> SEQUENCE INCREMENT MINVALUE CACHE CYCLE OWNED OWNER NONE
 
 // SQL Server PRIMARY KEY CLUSTERED
 %token <str> CLUSTERED NONCLUSTERED
@@ -352,12 +500,15 @@ func setDDL(yylex any, ddl *DDL) {
 // SQL SECURITY
 %token <str> DEFINER INVOKER
 
+// MySQL EVENT tokens
+%token <str> EVENT SCHEDULE EVERY COMPLETION PRESERVE ENABLE DISABLE REPLICA SLAVE STARTS ENDS DO
+
 %type <statement> statement
-%type <selStmt> select_statement select_statement_core base_select union_rhs
-%type <withClause> with_clause_opt with_clause
+%type <selStmt> select_statement select_statement_no_with select_statement_core base_select parenthesized_select union_rhs
+%type <withClause> with_clause
 %type <commonTableExprs> common_table_expr_list
 %type <commonTableExpr> common_table_expr
-%type <statement> insert_statement update_statement delete_statement set_statement declare_statement cursor_statement while_statement exec_statement return_statement use_statement
+%type <statement> insert_statement update_statement delete_statement set_statement declare_statement cursor_statement while_statement exec_statement return_statement use_statement pragma_statement
 %type <statement> if_statement matched_if_statement unmatched_if_statement trigger_statement_not_if
 %type <blockStatement> simple_if_body
 %type <statement> create_statement alter_statement drop_statement comment_statement
@@ -380,13 +531,17 @@ func setDDL(yylex any, ddl *DDL) {
 %type <objectName> object_name
 %type <aliasedTableName> aliased_table_name
 %type <indexHints> index_hint_list
-%type <expr> where_expression_opt
+%type <indexHint> index_hint
+%type <str> index_hint_for_opt
+%type <idents> index_hint_name_list_opt index_hint_name_list
+%type <ident> index_hint_name
+%type <expr> where_expression_opt exclude_where_opt
 %type <expr> condition
 %type <boolVal> boolean_value
 %type <str> int_value
-%type <str> compare extract_field
+%type <str> compare extract_field interval_unit
 %type <ins> insert_data
-%type <expr> value value_expression
+%type <expr> value value_expression typed_literal
 %type <expr> function_call_keyword function_call_nonkeyword function_call_generic function_call_conflict
 %type <str> is_suffix
 %type <colTuple> col_tuple
@@ -395,6 +550,9 @@ func setDDL(yylex any, ddl *DDL) {
 %type <valTuple> row_tuple tuple_or_empty
 %type <expr> tuple_expression
 %type <subquery> subquery
+%type <funcExpr> table_function
+%type <columns> table_column_list_opt
+%type <boolVal> with_ordinality_opt
 %type <colName> column_name
 %type <whens> when_expression_list
 %type <when> when_expression
@@ -421,8 +579,9 @@ func setDDL(yylex any, ddl *DDL) {
 %type <str> ignore_opt default_opt
 %type <empty> if_not_exists_opt
 %type <expr> when_expression_opt
-%type <str> reserved_keyword non_reserved_keyword col_name_keyword type_func_name_keyword
-%type <ident> sql_id reserved_sql_id extension_name, col_alias as_ci_opt
+%type <str> reserved_keyword non_reserved_keyword col_name_keyword type_func_name_keyword key_kw
+%type <str> trim_direction
+%type <ident> sql_id reserved_sql_id extension_name, col_alias col_label as_ci_opt
 %type <boolVal> unique_opt
 %type <expr> charset_value
 %type <ident> table_id reserved_table_id as_opt_id
@@ -431,15 +590,16 @@ func setDDL(yylex any, ddl *DDL) {
 %type <openJSONSchemaItem> openjson_schema_item
 %type <str> charset
 %type <str> set_session_or_global
-%type <convertType> convert_type simple_convert_type
+%type <convertType> convert_type simple_convert_type named_convert_type keyword_convert_type
 %type <columnType> column_type
+%type <str> type_modifier_list type_modifier spatial_keyword
 %type <columnType> bool_type numeric_type time_type char_type spatial_type
-%type <str> int_type_keyword float_type_keyword decimal_type_keyword money_type_keyword
+%type <str> int_type_keyword float_type_keyword decimal_type_keyword money_type_keyword numeric_bool_literal_type
 %type <columnType> int_type_spec float_type_spec decimal_type_spec money_type_spec double_type_spec
 %type <str> precision_opt varying_opt
 %type <optVal> length_opt max_length_opt current_timestamp
-%type <str> charset_opt collate_opt
-%type <boolVal> unsigned_opt zero_fill_opt array_opt time_zone_opt
+%type <str> charset_opt collate_opt type_collate_opt collation_name collation_name_qualified_opt
+%type <boolVal> unsigned_opt zero_fill_opt array_opt cast_array_opt time_zone_opt
 %type <empty> array_brackets
 %type <LengthScaleOption> float_length_opt decimal_length_opt
 %type <strs> enum_values
@@ -452,8 +612,10 @@ func setDDL(yylex any, ddl *DDL) {
 %type <exclusionPair> exclude_element
 %type <foreignKeyDefinition> foreign_key_definition foreign_key_without_options
 %type <ident> reference_option match_type_opt
-%type <ident> sql_id_opt privilege grantee
-%type <idents> sql_id_list privilege_list grantee_list
+%type <ident> sql_id_opt grantee
+%type <idents> sql_id_list grantee_list
+%type <privilege> privilege
+%type <privileges> privilege_list
 %type <str> index_or_key
 %type <str> equal_opt
 %type <TableSpec> table_spec table_column_list
@@ -469,6 +631,7 @@ func setDDL(yylex any, ddl *DDL) {
 %type <indexOption> index_option
 %type <indexOptions> index_option_list mssql_index_option_list
 %type <str> policy_as_opt policy_for_opt
+%type <idents> policy_to_opt
 %type <convertType> character_cast_opt
 %type <expr> using_opt with_check_opt
 %left <str> TYPECAST CHECK
@@ -498,19 +661,24 @@ func setDDL(yylex any, ddl *DDL) {
 %type <strs> table_hint_list table_hint_opt
 %type <str> table_hint
 %type <newQualifierColName> new_qualifier_column_name
-%type <boolVal> deferrable_opt initially_deferred_opt deferrable_clause initially_clause
+%type <boolValPtr> deferrable_opt initially_deferred_opt deferrable_clause initially_clause
 %type <boolVal> variadic_opt
 %type <str> with_data_opt
 %type <constraintOpts> deferrable_option
+%type <constraintOpts> trigger_deferrable_opt
+%type <transitionTables> trigger_referencing
+%type <str> trigger_for_each_opt trigger_exec_keyword
+%type <empty> trigger_old_kw trigger_referencing_kw
 %type <fkDeferOpts> fk_defer_opts
 %type <domainConstraints> domain_constraints_opt domain_constraint
 %type <functionArgs> function_args_opt function_args
 %type <functionArg> function_arg
-%type <str> function_return_type function_option set_value_list set_value
+%type <str> function_arg_mode_opt
+%type <expr> function_arg_default_opt
+%type <str> function_return_type returns_opt function_option set_value_list set_value
 %type <strs> function_options_opt function_options
 %type <arrayConstructor> array_constructor
 %type <exprs> array_element_list
-%type <expr> array_element
 %type <str> sql_security
 %type <overExpr> over_expression window_spec
 %token <str> OVER
@@ -525,6 +693,7 @@ func setDDL(yylex any, ddl *DDL) {
 %type <empty> nonclustered_columnstore
 %type <str> bool_option_name
 %type <strs> bool_option_name_list
+%type <str> event_schedule event_on_completion_opt event_status_opt event_comment_opt event_definer_user
 
 %start program
 
@@ -547,6 +716,8 @@ statement:
 | comment_statement
 | set_statement
 | use_statement
+| delete_statement
+| pragma_statement
 
 use_statement:
   USE sql_id
@@ -899,7 +1070,7 @@ create_statement:
     }
     $$ = $1
   }
-| CREATE unique_clustered_opt INDEX concurrently_opt sql_id ON table_name '(' index_column_list_or_expression ')' nulls_not_distinct_opt include_columns_opt where_expression_opt index_option_opt index_partition_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt ON table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
   {
     $$ = &DDL{
       Action: CreateIndex,
@@ -912,8 +1083,8 @@ create_statement:
         Clustered: bool($2[1]),
         Async: $4 == byte(2),
         Concurrently: $4 == byte(1),
-        NullsNotDistinct: bool($11),
-        Included: $12,
+        NullsNotDistinct: bool($12),
+        Included: $11,
         Where: NewWhere(WhereStr, $13),
         Options: $14,
         Partition: $15,
@@ -923,7 +1094,7 @@ create_statement:
     }
   }
 /* For PostgreSQL: CREATE INDEX IF NOT EXISTS */
-| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name '(' index_column_list_or_expression ')' nulls_not_distinct_opt include_columns_opt where_expression_opt index_option_opt index_partition_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
   {
     $$ = &DDL{
       Action: CreateIndex,
@@ -936,37 +1107,14 @@ create_statement:
         Clustered: bool($2[1]),
         Async: $4 == byte(2),
         Concurrently: $4 == byte(1),
-        NullsNotDistinct: bool($14),
-        Included: $15,
+        NullsNotDistinct: bool($15),
+        Included: $14,
         Where: NewWhere(WhereStr, $16),
         Options: $17,
         Partition: $18,
       },
       IndexCols: $12.IndexCols,
       IndexExpr: $12.IndexExpr,
-    }
-  }
-| CREATE unique_clustered_opt INDEX concurrently_opt ON table_name '(' index_column_list_or_expression ')' nulls_not_distinct_opt include_columns_opt where_expression_opt index_option_opt index_partition_opt
-  {
-    $$ = &DDL{
-      Action: CreateIndex,
-      Table: $6,
-      NewName: $6,
-      IndexSpec: &IndexSpec{
-        Name: NewIdent("", false),
-        Type: NewIdent("", false),
-        Unique: bool($2[0]),
-        Clustered: bool($2[1]),
-        Async: $4 == byte(2),
-        Concurrently: $4 == byte(1),
-        NullsNotDistinct: bool($10),
-        Included: $11,
-        Where: NewWhere(WhereStr, $12),
-        Options: $13,
-        Partition: $14,
-      },
-      IndexCols: $8.IndexCols,
-      IndexExpr: $8.IndexExpr,
     }
   }
 /* For MySQL */
@@ -988,7 +1136,7 @@ create_statement:
     }
   }
 /* For PostgreSQL */
-| CREATE unique_clustered_opt INDEX concurrently_opt sql_id ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' nulls_not_distinct_opt include_columns_opt index_option_opt where_expression_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
   {
     indexSpec := &IndexSpec{
       Name: $5,
@@ -996,9 +1144,9 @@ create_statement:
       Unique: bool($2[0]),
       Async: $4 == byte(2),
       Concurrently: $4 == byte(1),
-      NullsNotDistinct: bool($13),
+      NullsNotDistinct: bool($14),
       Where: NewWhere(WhereStr, $16),
-      Included: $14,
+      Included: $13,
     }
     if $15 != nil && len($15) > 0 {
       indexSpec.Options = $15
@@ -1013,7 +1161,7 @@ create_statement:
     }
   }
 /* For PostgreSQL: CREATE INDEX IF NOT EXISTS ... USING */
-| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' nulls_not_distinct_opt include_columns_opt index_option_opt where_expression_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
   {
     indexSpec := &IndexSpec{
       Name: $8,
@@ -1021,9 +1169,9 @@ create_statement:
       Unique: bool($2[0]),
       Async: $4 == byte(2),
       Concurrently: $4 == byte(1),
-      NullsNotDistinct: bool($16),
+      NullsNotDistinct: bool($17),
       Where: NewWhere(WhereStr, $19),
-      Included: $17,
+      Included: $16,
     }
     if $18 != nil && len($18) > 0 {
       indexSpec.Options = $18
@@ -1109,7 +1257,7 @@ create_statement:
       },
     }
   }
-| CREATE POLICY sql_id ON table_name policy_as_opt policy_for_opt TO sql_id_list using_opt with_check_opt
+| CREATE POLICY sql_id ON table_name policy_as_opt policy_for_opt policy_to_opt using_opt with_check_opt
   {
     $$ = &DDL{
       Action: CreatePolicy,
@@ -1118,9 +1266,9 @@ create_statement:
         Name: $3,
         Permissive: Permissive($6),
         Scope: $7,
-        To: $9,
-        Using: NewWhere(WhereStr, $10),
-        WithCheck: NewWhere(WhereStr, $11),
+        To: $8,
+        Using: NewWhere(WhereStr, $9),
+        WithCheck: NewWhere(WhereStr, $10),
       },
     }
   }
@@ -1251,7 +1399,7 @@ create_statement:
       },
     }
   }
-/* For PostgreSQL: CREATE TRIGGER ... FOR EACH ROW EXECUTE FUNCTION/PROCEDURE */
+/* For PostgreSQL: CREATE TRIGGER ... FOR EACH { ROW | STATEMENT } EXECUTE FUNCTION/PROCEDURE */
 | CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH ROW EXECUTE FUNCTION object_name '(' select_expression_list_opt ')'
   {
     $$ = &DDL{
@@ -1261,6 +1409,27 @@ create_statement:
         TableName: $7,
         Time: $4,
         Event: $5,
+        ForEach: "ROW",
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "FUNCTION",
+            FuncName: $13,
+            Args: SelectExprsToExprs($15),
+          },
+        },
+      },
+    }
+  }
+| CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH STATEMENT EXECUTE FUNCTION object_name '(' select_expression_list_opt ')'
+  {
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $3},
+        TableName: $7,
+        Time: $4,
+        Event: $5,
+        ForEach: "STATEMENT",
         Body: []Statement{
           &TriggerFuncExec{
             Keyword: "FUNCTION",
@@ -1280,6 +1449,7 @@ create_statement:
         TableName: $7,
         Time: $4,
         Event: $5,
+        ForEach: "ROW",
         Body: []Statement{
           &TriggerFuncExec{
             Keyword: "PROCEDURE",
@@ -1290,7 +1460,80 @@ create_statement:
       },
     }
   }
-/* For PostgreSQL: CREATE TRIGGER ... FOR EACH ROW WHEN (...) EXECUTE FUNCTION/PROCEDURE */
+| CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH STATEMENT EXECUTE PROCEDURE object_name '(' select_expression_list_opt ')'
+  {
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $3},
+        TableName: $7,
+        Time: $4,
+        Event: $5,
+        ForEach: "STATEMENT",
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "PROCEDURE",
+            FuncName: $13,
+            Args: SelectExprsToExprs($15),
+          },
+        },
+      },
+    }
+  }
+/*
+ * For PostgreSQL: CREATE CONSTRAINT TRIGGER ... FOR EACH ROW [WHEN (...)] EXECUTE FUNCTION/PROCEDURE
+ * PostgreSQL requires FOR EACH ROW for constraint triggers.
+ * The optional "FROM referenced_table_name" clause isn't supported yet.
+ */
+| CREATE CONSTRAINT TRIGGER sql_id trigger_time trigger_event_list ON table_name trigger_deferrable_opt FOR EACH ROW when_expression_opt EXECUTE FUNCTION object_name '(' select_expression_list_opt ')'
+  {
+    constraintOpts := $9
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $4},
+        TableName: $8,
+        Time: $5,
+        Event: $6,
+        ForEach: "ROW",
+        When: $13,
+        Constraint: true,
+        ConstraintOptions: &constraintOpts,
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "FUNCTION",
+            FuncName: $16,
+            Args: SelectExprsToExprs($18),
+          },
+        },
+      },
+    }
+  }
+| CREATE CONSTRAINT TRIGGER sql_id trigger_time trigger_event_list ON table_name trigger_deferrable_opt FOR EACH ROW when_expression_opt EXECUTE PROCEDURE object_name '(' select_expression_list_opt ')'
+  {
+    constraintOpts := $9
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $4},
+        TableName: $8,
+        Time: $5,
+        Event: $6,
+        ForEach: "ROW",
+        When: $13,
+        Constraint: true,
+        ConstraintOptions: &constraintOpts,
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "PROCEDURE",
+            FuncName: $16,
+            Args: SelectExprsToExprs($18),
+          },
+        },
+      },
+    }
+  }
+/* For PostgreSQL: CREATE TRIGGER ... FOR EACH { ROW | STATEMENT } WHEN (...) EXECUTE FUNCTION/PROCEDURE */
 | CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH ROW WHEN '(' expression ')' EXECUTE FUNCTION object_name '(' select_expression_list_opt ')'
   {
     $$ = &DDL{
@@ -1300,6 +1543,28 @@ create_statement:
         TableName: $7,
         Time: $4,
         Event: $5,
+        ForEach: "ROW",
+        When: &ParenExpr{Expr: $13},
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "FUNCTION",
+            FuncName: $17,
+            Args: SelectExprsToExprs($19),
+          },
+        },
+      },
+    }
+  }
+| CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH STATEMENT WHEN '(' expression ')' EXECUTE FUNCTION object_name '(' select_expression_list_opt ')'
+  {
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $3},
+        TableName: $7,
+        Time: $4,
+        Event: $5,
+        ForEach: "STATEMENT",
         When: &ParenExpr{Expr: $13},
         Body: []Statement{
           &TriggerFuncExec{
@@ -1320,6 +1585,7 @@ create_statement:
         TableName: $7,
         Time: $4,
         Event: $5,
+        ForEach: "ROW",
         When: &ParenExpr{Expr: $13},
         Body: []Statement{
           &TriggerFuncExec{
@@ -1328,6 +1594,112 @@ create_statement:
             Args: SelectExprsToExprs($19),
           },
         },
+      },
+    }
+  }
+| CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name FOR EACH STATEMENT WHEN '(' expression ')' EXECUTE PROCEDURE object_name '(' select_expression_list_opt ')'
+  {
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $3},
+        TableName: $7,
+        Time: $4,
+        Event: $5,
+        ForEach: "STATEMENT",
+        When: &ParenExpr{Expr: $13},
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: "PROCEDURE",
+            FuncName: $17,
+            Args: SelectExprsToExprs($19),
+          },
+        },
+      },
+    }
+  }
+/* For PostgreSQL: CREATE TRIGGER ... REFERENCING { OLD | NEW } TABLE [AS] name ... [FOR EACH { ROW | STATEMENT }] [WHEN (...)] EXECUTE FUNCTION/PROCEDURE */
+| CREATE TRIGGER sql_id trigger_time trigger_event_list ON table_name trigger_referencing trigger_for_each_opt when_expression_opt EXECUTE trigger_exec_keyword object_name '(' select_expression_list_opt ')'
+  {
+    $$ = &DDL{
+      Action: CreateTrigger,
+      Trigger: &Trigger{
+        Name: &ColName{Name: $3},
+        TableName: $7,
+        Time: $4,
+        Event: $5,
+        TransitionTables: $8,
+        ForEach: $9,
+        When: $10,
+        Body: []Statement{
+          &TriggerFuncExec{
+            Keyword: $12,
+            FuncName: $13,
+            Args: SelectExprsToExprs($15),
+          },
+        },
+      },
+    }
+  }
+/* For MySQL: CREATE EVENT */
+/* For MySQL: CREATE EVENT */
+| CREATE EVENT sql_id ON SCHEDULE event_schedule event_on_completion_opt event_status_opt event_comment_opt DO trigger_statements
+  {
+    $$ = &DDL{
+      Action: CreateEvent,
+      Event: &Event{
+        Name: &ColName{Name: $3},
+        Schedule: $6,
+        OnCompletion: $7,
+        Status: $8,
+        Comment: $9,
+        Body: $11,
+      },
+    }
+  }
+| CREATE EVENT IF NOT EXISTS sql_id ON SCHEDULE event_schedule event_on_completion_opt event_status_opt event_comment_opt DO trigger_statements
+  {
+    $$ = &DDL{
+      Action: CreateEvent,
+      Event: &Event{
+        Name: &ColName{Name: $6},
+        IfNotExists: true,
+        Schedule: $9,
+        OnCompletion: $10,
+        Status: $11,
+        Comment: $12,
+        Body: $14,
+      },
+    }
+  }
+| CREATE DEFINER '=' event_definer_user EVENT sql_id ON SCHEDULE event_schedule event_on_completion_opt event_status_opt event_comment_opt DO trigger_statements
+  {
+    $$ = &DDL{
+      Action: CreateEvent,
+      Event: &Event{
+        Name: &ColName{Name: $6},
+        Definer: $4,
+        Schedule: $9,
+        OnCompletion: $10,
+        Status: $11,
+        Comment: $12,
+        Body: $14,
+      },
+    }
+  }
+| CREATE DEFINER '=' event_definer_user EVENT IF NOT EXISTS sql_id ON SCHEDULE event_schedule event_on_completion_opt event_status_opt event_comment_opt DO trigger_statements
+  {
+    $$ = &DDL{
+      Action: CreateEvent,
+      Event: &Event{
+        Name: &ColName{Name: $9},
+        IfNotExists: true,
+        Definer: $4,
+        Schedule: $12,
+        OnCompletion: $13,
+        Status: $14,
+        Comment: $15,
+        Body: $17,
       },
     }
   }
@@ -1363,60 +1735,57 @@ create_statement:
   {
     $$ = &DDL{Action: CreateTable, NewName: $5, TableSpec: &TableSpec{}}
   }
-/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 1: RETURNS type AS body LANGUAGE lang */
-| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' RETURNS function_return_type AS STRING LANGUAGE reserved_sql_id function_options_opt
+/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 1: [RETURNS type] AS body LANGUAGE lang */
+| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' returns_opt AS STRING LANGUAGE reserved_sql_id function_options_opt
   {
     $$ = &DDL{
       Action: CreateFunction,
       Function: &Function{
         Name: $4,
         Args: $6,
-        ReturnType: $9,
-        Body: $11,
-        Language: $13.Name,
+        ReturnType: $8,
+        Body: $10,
+        Language: $12.Name,
         OrReplace: $2 != "",
-        Options: $14,
+        Options: $13,
       },
     }
   }
-/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 2: RETURNS type LANGUAGE lang AS body (pg_get_functiondef format) */
-| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' RETURNS function_return_type LANGUAGE reserved_sql_id AS STRING function_options_opt
+/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 2: [RETURNS type] LANGUAGE lang AS body (pg_get_functiondef format) */
+| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' returns_opt LANGUAGE reserved_sql_id AS STRING function_options_opt
   {
     $$ = &DDL{
       Action: CreateFunction,
       Function: &Function{
         Name: $4,
         Args: $6,
-        ReturnType: $9,
+        ReturnType: $8,
+        Body: $12,
+        Language: $10.Name,
+        OrReplace: $2 != "",
+        Options: $13,
+      },
+    }
+  }
+/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 3: [RETURNS type] LANGUAGE lang options AS body (pg_get_functiondef format with options before AS) */
+| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' returns_opt LANGUAGE reserved_sql_id function_options AS STRING
+  {
+    $$ = &DDL{
+      Action: CreateFunction,
+      Function: &Function{
+        Name: $4,
+        Args: $6,
+        ReturnType: $8,
         Body: $13,
-        Language: $11.Name,
+        Language: $10.Name,
         OrReplace: $2 != "",
-        Options: $14,
-      },
-    }
-  }
-/* For PostgreSQL: CREATE [OR REPLACE] FUNCTION - format 3: RETURNS type LANGUAGE lang options AS body (pg_get_functiondef format with options before AS) */
-| CREATE or_replace_opt FUNCTION object_name '(' function_args_opt ')' RETURNS function_return_type LANGUAGE reserved_sql_id function_options AS STRING
-  {
-    $$ = &DDL{
-      Action: CreateFunction,
-      Function: &Function{
-        Name: $4,
-        Args: $6,
-        ReturnType: $9,
-        Body: $14,
-        Language: $11.Name,
-        OrReplace: $2 != "",
-        Options: $12,
+        Options: $11,
       },
     }
   }
 | GRANT privilege_list ON TABLE table_name_list TO grantee_list
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($7))
     for i, g := range $7 {
       grantees[i] = g.Name
@@ -1450,10 +1819,7 @@ create_statement:
   }
 | GRANT privilege_list ON TABLE table_name_list TO grantee_list WITH GRANT OPTION
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($7))
     for i, g := range $7 {
       grantees[i] = g.Name
@@ -1489,10 +1855,7 @@ create_statement:
   }
 | GRANT privilege_list ON table_name_list TO grantee_list
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($6))
     for i, g := range $6 {
       grantees[i] = g.Name
@@ -1526,10 +1889,7 @@ create_statement:
   }
 | GRANT privilege_list ON table_name_list TO grantee_list WITH GRANT OPTION
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($6))
     for i, g := range $6 {
       grantees[i] = g.Name
@@ -1563,12 +1923,119 @@ create_statement:
       $$ = &MultiStatement{Statements: stmts}
     }
   }
+| GRANT privilege_list ON SEQUENCE table_name_list TO grantee_list
+  {
+    privs := $2
+    grantees := make([]string, len($7))
+    for i, g := range $7 {
+      grantees[i] = g.Name
+    }
+
+    if len($5) == 1 {
+      $$ = &DDL{
+        Action: GrantPrivilege,
+        Table: $5[0],
+        Grant: &Grant{
+          IsGrant: true,
+          Privileges: privs,
+          Grantees: grantees,
+          ObjectType: "SEQUENCE",
+        },
+      }
+    } else {
+      stmts := make([]Statement, len($5))
+      for i, table := range $5 {
+        stmts[i] = &DDL{
+          Action: GrantPrivilege,
+          Table: table,
+          Grant: &Grant{
+            IsGrant: true,
+            Privileges: privs,
+            Grantees: grantees,
+            ObjectType: "SEQUENCE",
+          },
+        }
+      }
+      $$ = &MultiStatement{Statements: stmts}
+    }
+  }
+| GRANT privilege_list ON SEQUENCE table_name_list TO grantee_list WITH GRANT OPTION
+  {
+    privs := $2
+    grantees := make([]string, len($7))
+    for i, g := range $7 {
+      grantees[i] = g.Name
+    }
+
+    if len($5) == 1 {
+      $$ = &DDL{
+        Action: GrantPrivilege,
+        Table: $5[0],
+        Grant: &Grant{
+          IsGrant: true,
+          Privileges: privs,
+          Grantees: grantees,
+          ObjectType: "SEQUENCE",
+          WithGrantOption: true,
+        },
+      }
+    } else {
+      stmts := make([]Statement, len($5))
+      for i, table := range $5 {
+        stmts[i] = &DDL{
+          Action: GrantPrivilege,
+          Table: table,
+          Grant: &Grant{
+            IsGrant: true,
+            Privileges: privs,
+            Grantees: grantees,
+            ObjectType: "SEQUENCE",
+            WithGrantOption: true,
+          },
+        }
+      }
+      $$ = &MultiStatement{Statements: stmts}
+    }
+  }
+| REVOKE privilege_list ON SEQUENCE table_name_list FROM grantee_list
+  {
+    privs := $2
+    grantees := make([]string, len($7))
+    for i, g := range $7 {
+      grantees[i] = g.Name
+    }
+
+    if len($5) == 1 {
+      $$ = &DDL{
+        Action: RevokePrivilege,
+        Table: $5[0],
+        Grant: &Grant{
+          IsGrant: false,
+          Privileges: privs,
+          Grantees: grantees,
+          ObjectType: "SEQUENCE",
+        },
+      }
+    } else {
+      stmts := make([]Statement, len($5))
+      for i, table := range $5 {
+        stmts[i] = &DDL{
+          Action: RevokePrivilege,
+          Table: table,
+          Grant: &Grant{
+            IsGrant: false,
+            Privileges: privs,
+            Grantees: grantees,
+            ObjectType: "SEQUENCE",
+          },
+        }
+      }
+      $$ = &MultiStatement{Statements: stmts}
+    }
+  }
 | REVOKE privilege_list ON TABLE table_name_list FROM grantee_list
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($7))
     for i, g := range $7 {
       grantees[i] = g.Name
@@ -1602,10 +2069,7 @@ create_statement:
   }
 | REVOKE privilege_list ON TABLE table_name_list FROM grantee_list CASCADE
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($7))
     for i, g := range $7 {
       grantees[i] = g.Name
@@ -1641,10 +2105,7 @@ create_statement:
   }
 | REVOKE privilege_list ON TABLE table_name_list FROM grantee_list RESTRICT
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($7))
     for i, g := range $7 {
       grantees[i] = g.Name
@@ -1680,10 +2141,7 @@ create_statement:
   }
 | REVOKE privilege_list ON table_name_list FROM grantee_list
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($6))
     for i, g := range $6 {
       grantees[i] = g.Name
@@ -1717,10 +2175,7 @@ create_statement:
   }
 | REVOKE privilege_list ON table_name_list FROM grantee_list CASCADE
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($6))
     for i, g := range $6 {
       grantees[i] = g.Name
@@ -1756,10 +2211,7 @@ create_statement:
   }
 | REVOKE privilege_list ON table_name_list FROM grantee_list RESTRICT
   {
-    privs := make([]string, len($2))
-    for i, p := range $2 {
-      privs[i] = p.Name
-    }
+    privs := $2
     grantees := make([]string, len($6))
     for i, g := range $6 {
       grantees[i] = g.Name
@@ -1825,7 +2277,44 @@ alter_statement:
       IndexCols: $10,
     }
   }
-| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id PRIMARY KEY '(' index_column_list ')'
+| ALTER ignore_opt TABLE table_name ADD UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
+  {
+    $$ = &DDL{
+      Action: AddIndex,
+      Table: $4,
+      NewName: $4,
+      IndexSpec: &IndexSpec{
+        Name: NewIdent("", false),
+        Unique: true,
+        Primary: false,
+        Constraint: true,
+        NullsNotDistinct: bool($7),
+        Included: $11,
+        ConstraintOptions: &ConstraintOptions{
+          Deferrable: $12 != nil && bool(*$12),
+          InitiallyDeferred: $13 != nil && bool(*$13),
+        },
+      },
+      IndexCols: $9,
+    }
+  }
+| ALTER ignore_opt TABLE table_name ADD PRIMARY key_kw '(' index_column_list ')' include_columns_opt
+  {
+    $$ = &DDL{
+      Action: AddPrimaryKey,
+      Table: $4,
+      NewName: $4,
+      IndexSpec: &IndexSpec{
+        Name: NewIdent("", false),
+        Type: NewIdent("PRIMARY KEY", false),
+        Unique: true,
+        Primary: true,
+        Included: $11,
+      },
+      IndexCols: $9,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id PRIMARY key_kw '(' index_column_list ')' include_columns_opt
   {
     $$ = &DDL{
       Action: AddPrimaryKey,
@@ -1833,13 +2322,15 @@ alter_statement:
       NewName: $5,
       IndexSpec: &IndexSpec{
         Name: $8,
-        Unique: false,
+        Type: NewIdent("PRIMARY KEY", false),
+        Unique: true,
         Primary: true,
+        Included: $14,
       },
       IndexCols: $12,
     }
   }
-| ALTER ignore_opt TABLE table_name ADD CONSTRAINT sql_id UNIQUE '(' index_column_list ')' deferrable_opt initially_deferred_opt
+| ALTER ignore_opt TABLE table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
   {
     $$ = &DDL{
       Action: AddIndex,
@@ -1850,12 +2341,35 @@ alter_statement:
         Unique: true,
         Primary: false,
         Constraint: true,
+        NullsNotDistinct: bool($9),
+        Included: $13,
         ConstraintOptions: &ConstraintOptions{
-          Deferrable: bool($12),
-          InitiallyDeferred: bool($13),
+          Deferrable: $14 != nil && bool(*$14),
+          InitiallyDeferred: $15 != nil && bool(*$15),
         },
       },
-      IndexCols: $10,
+      IndexCols: $11,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
+  {
+    $$ = &DDL{
+      Action: AddIndex,
+      Table: $5,
+      NewName: $5,
+      IndexSpec: &IndexSpec{
+        Name: $8,
+        Unique: true,
+        Primary: false,
+        Constraint: true,
+        NullsNotDistinct: bool($10),
+        Included: $14,
+        ConstraintOptions: &ConstraintOptions{
+          Deferrable: $15 != nil && bool(*$15),
+          InitiallyDeferred: $16 != nil && bool(*$16),
+        },
+      },
+      IndexCols: $12,
     }
   }
 /* For SQL Server */
@@ -1903,6 +2417,14 @@ alter_statement:
       Exclusion: $6,
     }
   }
+| ALTER ignore_opt TABLE ONLY table_name ADD exclude_definition
+  {
+    $$ = &DDL{
+      Action: AddExclusion,
+      Table: $5,
+      Exclusion: $7,
+    }
+  }
 | ALTER ignore_opt TABLE table_name ADD foreign_key_definition
   {
     $$ = &DDL{
@@ -1921,19 +2443,120 @@ alter_statement:
       ForeignKey: $7,
     }
   }
+/* For PostgreSQL row level security */
+| ALTER ignore_opt TABLE table_name OWNER TO grantee
+  {
+    $$ = &DDL{
+      Action: SetTableOwner,
+      Table: $4,
+      OwnerRole: $7,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name OWNER TO grantee
+  {
+    $$ = &DDL{
+      Action: SetTableOwner,
+      Table: $5,
+      OwnerRole: $8,
+    }
+  }
+| ALTER ignore_opt TABLE IF EXISTS table_name OWNER TO grantee
+  {
+    $$ = &DDL{
+      Action: SetTableOwner,
+      IfExists: true,
+      Table: $6,
+      OwnerRole: $9,
+    }
+  }
+| ALTER ignore_opt VIEW table_name OWNER TO grantee
+  {
+    $$ = &DDL{
+      Action: SetTableOwner,
+      Table: $4,
+      OwnerRole: $7,
+    }
+  }
+| ALTER ignore_opt MATERIALIZED VIEW table_name OWNER TO grantee
+  {
+    $$ = &DDL{
+      Action: SetTableOwner,
+      Table: $5,
+      OwnerRole: $8,
+    }
+  }
+| ALTER ignore_opt TABLE IF EXISTS ONLY table_name OWNER TO grantee
+  {
+    $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
+  }
+| ALTER ignore_opt VIEW IF EXISTS table_name OWNER TO grantee
+  {
+    $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $6, OwnerRole: $9}
+  }
+| ALTER ignore_opt MATERIALIZED VIEW IF EXISTS table_name OWNER TO grantee
+  {
+    $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
+  }
+| ALTER ignore_opt TABLE table_name ENABLE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: EnableRowLevelSecurity,
+      Table: $4,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name ENABLE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: EnableRowLevelSecurity,
+      Table: $5,
+    }
+  }
+| ALTER ignore_opt TABLE table_name DISABLE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: DisableRowLevelSecurity,
+      Table: $4,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name DISABLE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: DisableRowLevelSecurity,
+      Table: $5,
+    }
+  }
+| ALTER ignore_opt TABLE table_name FORCE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: ForceRowLevelSecurity,
+      Table: $4,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name FORCE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: ForceRowLevelSecurity,
+      Table: $5,
+    }
+  }
+| ALTER ignore_opt TABLE table_name NO FORCE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: NoForceRowLevelSecurity,
+      Table: $4,
+    }
+  }
+| ALTER ignore_opt TABLE ONLY table_name NO FORCE ROW LEVEL SECURITY
+  {
+    $$ = &DDL{
+      Action: NoForceRowLevelSecurity,
+      Table: $5,
+    }
+  }
 
 alter_object_type_index:
   INDEX
 | KEY
-
-with_clause_opt:
-  {
-    $$ = nil
-  }
-| with_clause
-  {
-    $$ = $1
-  }
 
 with_clause:
   WITH common_table_expr_list
@@ -1960,28 +2583,46 @@ common_table_expr:
   {
     $$ = &CommonTableExpr{Name: $1, Definition: $4}
   }
+| table_id '(' column_list ')' AS '(' select_statement ')'
+  {
+    $$ = &CommonTableExpr{Name: $1, Columns: $3, Definition: $7}
+  }
 
 select_statement:
-  with_clause_opt select_statement_core order_by_opt limit_opt lock_opt
+  select_statement_no_with
   {
-    switch core := $2.(type) {
+    $$ = $1
+  }
+| with_clause select_statement_no_with
+  {
+    switch stmt := $2.(type) {
     case *Select:
-      core.OrderBy = $3
-      core.Limit = $4
-      core.Lock = $5
-      core.With = $1
+      stmt.With = $1
+      $$ = stmt
+    case *Union:
+      stmt.With = $1
+      $$ = stmt
+    default:
+      panic("unreachable")
+    }
+  }
+
+select_statement_no_with:
+  select_statement_core order_by_opt limit_opt lock_opt
+  {
+    switch core := $1.(type) {
+    case *Select:
+      core.OrderBy = $2
+      core.Limit = $3
+      core.Lock = $4
       $$ = core
     case *Union:
-      core.OrderBy = $3
-      core.Limit = $4
-      core.Lock = $5
-      core.With = $1
-      $$ = core
-    case *ParenSelect:
-      // ParenSelect should not have OrderBy/Limit/Lock at this level
+      core.OrderBy = $2
+      core.Limit = $3
+      core.Lock = $4
       $$ = core
     default:
-      $$ = $2
+      panic("unreachable")
     }
   }
 
@@ -1990,6 +2631,10 @@ select_statement_core:
   base_select
   {
     $$ = $1
+  }
+| parenthesized_select union_op union_rhs
+  {
+    $$ = &Union{Type: $2, Left: $1, Right: $3}
   }
 | select_statement_core union_op union_rhs
   {
@@ -2023,24 +2668,15 @@ union_rhs:
   {
     $$ = $1
   }
-| '(' with_clause_opt select_statement_core order_by_opt limit_opt lock_opt ')'
+| parenthesized_select
   {
-    switch core := $3.(type) {
-    case *Select:
-      core.OrderBy = $4
-      core.Limit = $5
-      core.Lock = $6
-      core.With = $2
-      $$ = &ParenSelect{Select: core}
-    case *Union:
-      core.OrderBy = $4
-      core.Limit = $5
-      core.Lock = $6
-      core.With = $2
-      $$ = &ParenSelect{Select: core}
-    default:
-      $$ = &ParenSelect{Select: core}
-    }
+    $$ = $1
+  }
+
+parenthesized_select:
+  '(' select_statement ')'
+  {
+    $$ = &ParenSelect{Select: $2}
   }
 
 
@@ -2106,6 +2742,33 @@ delete_statement:
   {
     $$ = &Delete{Comments: Comments($2), Targets: $3, TableExprs: $5, Where: NewWhere(WhereStr, $6)}
   }
+
+// sqldef does not manage pragmas. This rule exists only so that schema exports
+// which emit PRAGMA lines (Cloudflare D1, for one) parse instead of erroring;
+// the statement is dropped by the caller.
+pragma_statement:
+  PRAGMA sql_id
+  {
+    $$ = &Pragma{Name: $2}
+  }
+| PRAGMA sql_id '=' pragma_value
+  {
+    $$ = &Pragma{Name: $2}
+  }
+| PRAGMA sql_id '(' pragma_value ')'
+  {
+    $$ = &Pragma{Name: $2}
+  }
+
+pragma_value:
+  sql_id
+| STRING
+| INTEGRAL
+| FLOAT
+| ON
+| OFF
+| TRUE
+| FALSE
 
 from_or_using:
   FROM {}
@@ -2605,6 +3268,70 @@ trigger_time:
     $$ = $1 + " " + $2
   }
 
+trigger_referencing:
+  trigger_referencing_kw trigger_old_kw TABLE as_opt table_id
+  {
+    $$ = TriggerTransitionTables{Old: $5}
+  }
+| trigger_referencing_kw NEW TABLE as_opt table_id
+  {
+    $$ = TriggerTransitionTables{New: $5}
+  }
+| trigger_referencing_kw trigger_old_kw TABLE as_opt table_id NEW TABLE as_opt table_id
+  {
+    $$ = TriggerTransitionTables{Old: $5, New: $9}
+  }
+| trigger_referencing_kw NEW TABLE as_opt table_id trigger_old_kw TABLE as_opt table_id
+  {
+    $$ = TriggerTransitionTables{Old: $9, New: $5}
+  }
+
+// REFERENCING is matched as an identifier instead of a keyword token because keyword
+// tokens are case-folded, which would change the name of a table or column named
+// REFERENCING in other dialects (e.g. MySQL with lower_case_table_names=0).
+trigger_referencing_kw:
+  ID
+  {
+    if $1.Quoted || !strings.EqualFold($1.Name, "referencing") {
+      return abortParse(yylex, fmt.Sprintf("syntax error around '%s'", $1.Name))
+    }
+    $$ = struct{}{}
+  }
+
+// OLD is matched as an identifier instead of a keyword token so that the
+// OLD.column references in WHEN conditions and function bodies keep parsing as before.
+trigger_old_kw:
+  ID
+  {
+    if $1.Quoted || !strings.EqualFold($1.Name, "old") {
+      return abortParse(yylex, fmt.Sprintf("syntax error around '%s'", $1.Name))
+    }
+    $$ = struct{}{}
+  }
+
+trigger_for_each_opt:
+  {
+    $$ = ""
+  }
+| FOR EACH ROW
+  {
+    $$ = "ROW"
+  }
+| FOR EACH STATEMENT
+  {
+    $$ = "STATEMENT"
+  }
+
+trigger_exec_keyword:
+  FUNCTION
+  {
+    $$ = "FUNCTION"
+  }
+| PROCEDURE
+  {
+    $$ = "PROCEDURE"
+  }
+
 trigger_event:
   INSERT
   {
@@ -2636,6 +3363,94 @@ trigger_event_list:
 | trigger_event_list OR trigger_event
   {
     $$ = append($$, $3)
+  }
+
+// MySQL EVENT schedule, ON COMPLETION, status, and comment clauses.
+// Schedule is stored as a raw string to avoid complex expression grammar for timestamp arithmetic.
+event_schedule:
+  EVERY value_expression table_id
+  {
+    $$ = fmt.Sprintf("EVERY %s %s", String($2), $3.Name)
+  }
+| EVERY value_expression table_id STARTS value_expression
+  {
+    $$ = fmt.Sprintf("EVERY %s %s STARTS %s", String($2), $3.Name, String($5))
+  }
+| EVERY value_expression table_id STARTS value_expression ENDS value_expression
+  {
+    $$ = fmt.Sprintf("EVERY %s %s STARTS %s ENDS %s", String($2), $3.Name, String($5), String($7))
+  }
+| EVERY value_expression table_id ENDS value_expression
+  {
+    $$ = fmt.Sprintf("EVERY %s %s ENDS %s", String($2), $3.Name, String($5))
+  }
+| AT value_expression
+  {
+    $$ = fmt.Sprintf("AT %s", String($2))
+  }
+
+event_on_completion_opt:
+  /* empty */
+  {
+    $$ = ""
+  }
+| ON COMPLETION PRESERVE
+  {
+    $$ = "PRESERVE"
+  }
+| ON COMPLETION NOT PRESERVE
+  {
+    $$ = "NOT PRESERVE"
+  }
+
+event_status_opt:
+  /* empty */
+  {
+    $$ = ""
+  }
+| ENABLE
+  {
+    $$ = "ENABLE"
+  }
+| DISABLE
+  {
+    $$ = "DISABLE"
+  }
+| DISABLE ON REPLICA
+  {
+    $$ = "DISABLE ON REPLICA"
+  }
+| DISABLE ON SLAVE
+  {
+    $$ = "DISABLE ON SLAVE"
+  }
+
+event_comment_opt:
+  /* empty */
+  {
+    $$ = ""
+  }
+| COMMENT_KEYWORD STRING
+  {
+    $$ = $2
+  }
+
+// event_definer_user matches MySQL DEFINER user specifications:
+// - Single-quoted: 'user'@'host' (user-written SQL)
+// - Backtick-quoted: `user`@`host` (SHOW CREATE EVENT output)
+// - CURRENT_USER keyword
+event_definer_user:
+  STRING ID STRING
+  {
+    $$ = QuoteString($1, backslashEscapes(yylex)) + "@" + QuoteString($3, backslashEscapes(yylex))
+  }
+| sql_id ID sql_id
+  {
+    $$ = fmt.Sprintf("`%s`@`%s`", $1.Name, $3.Name)
+  }
+| CURRENT_USER
+  {
+    $$ = "CURRENT_USER"
   }
 
 trigger_statements:
@@ -2734,6 +3549,15 @@ return_statement:
     $$ = &Return{ Expr: $2 }
   }
 
+policy_to_opt:
+  {
+    $$ = nil
+  }
+| TO sql_id_list
+  {
+    $$ = $2
+  }
+
 policy_as_opt:
   {
     $$ = ""
@@ -2813,7 +3637,7 @@ or_replace_opt:
   }
 | OR REPLACE
   {
-    $$ = ""
+    $$ = "or replace"
   }
 
 drop_statement:
@@ -2908,10 +3732,7 @@ table_spec:
   }
 | '(' table_column_list ',' error ')' table_option_list table_partition_by_opt
   {
-    yylex.Error("trailing comma is not allowed in column definitions")
-    $$ = $2
-    $$.Options = $6
-    $$.Partition = $7
+    return abortParse(yylex, "trailing comma is not allowed in column definitions")
   }
 
 // PostgreSQL PARTITION BY clause for partitioned tables
@@ -3081,7 +3902,7 @@ table_column_list:
   }
 
 exclude_definition:
-  CONSTRAINT sql_id EXCLUDE '(' exclude_element_list ')' where_expression_opt
+  CONSTRAINT sql_id EXCLUDE '(' exclude_element_list ')' exclude_where_opt
   {
     $$ = &ExclusionDefinition{
       ConstraintName: $2,
@@ -3090,7 +3911,7 @@ exclude_definition:
       Where: NewWhere(WhereStr, $7),
     }
   }
-| CONSTRAINT sql_id EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' where_expression_opt
+| CONSTRAINT sql_id EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt
   {
     $$ = &ExclusionDefinition{
       ConstraintName: $2,
@@ -3098,6 +3919,34 @@ exclude_definition:
       Exclusions: $7,
       Where: NewWhere(WhereStr, $9),
     }
+  }
+| EXCLUDE '(' exclude_element_list ')' exclude_where_opt
+  {
+    $$ = &ExclusionDefinition{
+      IndexType: NewIdent("", false), // Default index type
+      Exclusions: $3,
+      Where: NewWhere(WhereStr, $5),
+    }
+  }
+| EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt
+  {
+    $$ = &ExclusionDefinition{
+      IndexType: $3, // GIST, btree, hash, etc.
+      Exclusions: $5,
+      Where: NewWhere(WhereStr, $7),
+    }
+  }
+
+// PostgreSQL EXCLUDE syntax requires parens around the predicate:
+// EXCLUDE (...) WHERE ( predicate ). Consume the parens as syntax so the
+// predicate AST is the raw expression, not a ParenExpr wrapper.
+exclude_where_opt:
+  {
+    $$ = nil
+  }
+| WHERE '(' expression ')'
+  {
+    $$ = $3
   }
 
 exclude_element_list:
@@ -3126,9 +3975,8 @@ exclude_element:
       Operator: "&&",
     }
   }
-| expression WITH OR
+| expression WITH CONCAT
   {
-    // OR token represents || in the lexer
     $$ = ExclusionPair{
       Expression: $1,
       Operator: "||",
@@ -3149,6 +3997,14 @@ column_definition:
     $$ = &ColumnDefinition{Name: $1, Type: $2}
   }
 | non_reserved_keyword column_definition_type
+  {
+    $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
+  }
+| PG_KEY column_definition_type
+  {
+    $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
+  }
+| PG_COMMENT column_definition_type
   {
     $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
   }
@@ -3184,6 +4040,21 @@ column_type:
     // Custom type (e.g., domain name) - preserve quote information in TypeIdent
     $$ = ColumnType{Type: $1.Name, TypeIdent: $1}
   }
+| sql_id '(' type_modifier_list ')'
+  {
+    // Custom type with a modifier, such as the PostGIS geometry(Point,4326).
+    //
+    // TypeIdent is deliberately left unset, unlike the rule above. It carries the quoting of a
+    // custom type name, and the pgquery parser never sets it, while haveSameDataType reads an
+    // empty one on one side as a different type. Until this PR every one of these statements
+    // failed here and went to pgquery, so setting it would make a column that never changed
+    // come out altered whenever the two schemas were read by different parsers.
+    columnType, err := typeWithModifier(yylex, ColumnType{Type: $1.Name}, $3)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = columnType
+  }
 | ANY
   {
     $$ = ColumnType{Type: "ANY"}
@@ -3196,10 +4067,38 @@ column_type:
   {
     $$ = ColumnType{Type: $1.Name + "." + $3.Name}
   }
+| ID '.' ID '(' type_modifier_list ')'
+  {
+    // A schema-qualified type with a modifier, which is how PostgreSQL spells
+    // the type when the extension's schema is not on the search_path:
+    // public.geometry(Point,4326).
+    columnType, err := typeWithModifier(yylex, ColumnType{Type: $1.Name + "." + $3.Name}, $5)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = columnType
+  }
+| ID '.' GEOMETRY '(' type_modifier_list ')'
+  {
+    // GEOMETRY is a keyword of this grammar, so the rule above does not cover
+    // public.geometry(Point,4326).
+    columnType, err := typeWithModifier(yylex, ColumnType{Type: $1.Name + "." + $3}, $5)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = columnType
+  }
+| ID '.' GEOMETRY
+  {
+    $$ = ColumnType{Type: $1.Name + "." + $3}
+  }
 
 column_definition_type:
-  column_type array_opt
+  column_type array_opt type_collate_opt
   {
+    if $3 != "" {
+      $1.Collate = $3
+    }
     $1.NotNull = nil
     $1.Default = nil
     $1.Srid = nil
@@ -3219,6 +4118,17 @@ column_definition_type:
 | column_definition_type NOT NULL
   {
     $1.NotNull = NewBoolVal(true)
+    $$ = $1
+  }
+// SQLite3, MySQL and PostgreSQL also accept COLLATE after other column constraints,
+// e.g. "name text NOT NULL COLLATE NOCASE"; SQL Server does not
+| column_definition_type COLLATE ID collate_after_constraints collation_name_qualified_opt
+  {
+    if $5 == "" {
+      $1.Collate = collationNamePart(yylex, $3)
+    } else {
+      $1.Collate = collationNamePart(yylex, $3) + "." + $5
+    }
     $$ = $1
   }
 | column_definition_type default_definition
@@ -3273,12 +4183,12 @@ column_definition_type:
     $1.AutoRandomRange = rangeBits
     $$ = $1
   }
-| column_definition_type PRIMARY KEY
+| column_definition_type PRIMARY key_kw
   {
     $1.KeyOpt = colKeyPrimary
     $$ = $1
   }
-| column_definition_type CONSTRAINT sql_id PRIMARY KEY
+| column_definition_type CONSTRAINT sql_id PRIMARY key_kw
   {
     // Named inline primary key constraint (e.g., "id INT CONSTRAINT pk_name PRIMARY KEY")
     $1.KeyOpt = colKeyPrimary
@@ -3323,7 +4233,7 @@ column_definition_type:
   }
 | column_definition_type COMMENT_KEYWORD STRING
   {
-    $1.Comment = NewStrVal($3)
+    $1.Comment = newStrVal(yylex, $3)
     $$ = $1
   }
 | column_definition_type REFERENCES table_name
@@ -3337,8 +4247,8 @@ column_definition_type:
     $1.References           = $3
     $1.ReferenceNames       = $5
     $1.ReferenceMatch       = $7
-    $1.ReferenceDeferrable  = &$8
-    $1.ReferenceInitDeferred = &$9
+    $1.ReferenceDeferrable  = $8
+    $1.ReferenceInitDeferred = $9
     $$ = $1
   }
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON DELETE reference_option fk_defer_opts
@@ -3392,13 +4302,13 @@ column_definition_type:
     $$ = $1
   }
 // for MSSQL: column-level FOREIGN KEY REFERENCES syntax
-| column_definition_type FOREIGN KEY REFERENCES table_name '(' column_list ')'
+| column_definition_type FOREIGN key_kw REFERENCES table_name '(' column_list ')'
   {
     $1.References     = $5
     $1.ReferenceNames = $7
     $$ = $1
   }
-// for MySQL and PostgreSQL
+// for MySQL, PostgreSQL, and SQLite3
 | column_definition_type AS '(' expression ')' VIRTUAL
   {
     $1.Generated = &GeneratedColumn{Expr: $4, GeneratedType: "VIRTUAL"}
@@ -3409,6 +4319,12 @@ column_definition_type:
     $1.Generated = &GeneratedColumn{Expr: $4, GeneratedType: "STORED"}
     $$ = $1
   }
+// SQLite3: trailing VIRTUAL/STORED is optional and defaults to VIRTUAL
+| column_definition_type AS '(' expression ')'
+  {
+    $1.Generated = &GeneratedColumn{Expr: $4, GeneratedType: "VIRTUAL"}
+    $$ = $1
+  }
 | column_definition_type GENERATED identity_behavior AS '(' expression ')' VIRTUAL
   {
     $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL"}
@@ -3417,6 +4333,12 @@ column_definition_type:
 | column_definition_type GENERATED identity_behavior AS '(' expression ')' STORED
   {
     $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "STORED"}
+    $$ = $1
+  }
+// SQLite3: trailing VIRTUAL/STORED is optional and defaults to VIRTUAL
+| column_definition_type GENERATED identity_behavior AS '(' expression ')'
+  {
+    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL"}
     $$ = $1
   }
 // for PostgreSQL
@@ -3457,23 +4379,59 @@ default_definition:
     $$ = DefaultExpression{Expr: $2}
   }
 
+// Shared leaf so the supported <type> '<value>' forms can't drift between the
+// default/value/array contexts.
+typed_literal:
+  DATE STRING
+  {
+    $$ = &TypedLiteral{Type: "date", Value: newStrVal(yylex, $2)}
+  }
+| TIME STRING
+  {
+    $$ = &TypedLiteral{Type: "time", Value: newStrVal(yylex, $2)}
+  }
+| TIMESTAMP STRING
+  {
+    $$ = &TypedLiteral{Type: "timestamp", Value: newStrVal(yylex, $2)}
+  }
+| numeric_bool_literal_type STRING
+  {
+    $$ = &TypedLiteral{Type: $1, Value: newStrVal(yylex, $2)}
+  }
+| money_type_keyword STRING
+  {
+    $$ = &TypedLiteral{Type: $1, Value: newStrVal(yylex, $2)}
+  }
+| JSON STRING
+  {
+    $$ = &TypedLiteral{Type: "json", Value: newStrVal(yylex, $2)}
+  }
+| JSONB STRING
+  {
+    $$ = &TypedLiteral{Type: "jsonb", Value: newStrVal(yylex, $2)}
+  }
+| UUID STRING
+  {
+    $$ = &TypedLiteral{Type: "uuid", Value: newStrVal(yylex, $2)}
+  }
+
 default_value_expression:
   STRING character_cast_opt
   {
     if $2 != nil {
-      $$ = &CastExpr{Expr: NewStrVal($1), Type: $2}
+      $$ = &CastExpr{Expr: newStrVal(yylex, $1), Type: $2}
     } else {
-      $$ = NewStrVal($1)
+      $$ = newStrVal(yylex, $1)
     }
   }
 | sql_id STRING
   {
     // MySQL charset introducer syntax: _charset_name'string'
-    $$ = NewStrVal($2)
+    $$ = newStrVal(yylex, $2)
   }
 | UNICODE_STRING
   {
-    $$ = NewUnicodeStrVal($1)
+    $$ = newUnicodeStrVal(yylex, $1)
   }
 | INTEGRAL
   {
@@ -3523,25 +4481,17 @@ default_value_expression:
   {
     $$ = $1
   }
-| NEWID '(' ')'
+| typed_literal
   {
-    $$ = &FuncExpr{Name: NewIdent($1, false)}
+    $$ = $1
   }
-| NEWSEQUENTIALID '(' ')'
+| INTERVAL STRING
   {
-    $$ = &FuncExpr{Name: NewIdent($1, false)}
+    $$ = &IntervalExpr{Expr: newStrVal(yylex, $2)}
   }
-| DATE STRING
+| INTERVAL STRING interval_unit
   {
-    $$ = &TypedLiteral{Type: "date", Value: NewStrVal($2)}
-  }
-| TIME STRING
-  {
-    $$ = &TypedLiteral{Type: "time", Value: NewStrVal($2)}
-  }
-| TIMESTAMP STRING
-  {
-    $$ = &TypedLiteral{Type: "timestamp", Value: NewStrVal($2)}
+    $$ = &IntervalExpr{Expr: newStrVal(yylex, $2), Unit: $3}
   }
 | variadic_opt array_constructor
   {
@@ -3549,11 +4499,15 @@ default_value_expression:
   }
 | default_value_expression TYPECAST simple_convert_type array_opt
   {
-    t := $3
-    if $4 {
-      t = &ConvertType{Type: t.Type + "[]", Length: t.Length, Scale: t.Scale}
+    $$ = &CastExpr{Expr: $1, Type: arrayCastType($3, $4)}
+  }
+| default_value_expression TYPECAST DOUBLE PRECISION array_opt
+  {
+    t := "double precision"
+    if $5 {
+      t += "[]"
     }
-    $$ = &CastExpr{Expr: $1, Type: t}
+    $$ = &CastExpr{Expr: $1, Type: &ConvertType{Type: t}}
   }
 | default_value_expression '+' default_value_expression
   {
@@ -3602,7 +4556,15 @@ default_value_expression:
   }
 | '(' default_value_expression ')'
   {
-    $$ = $2
+    // Preserve the parentheses instead of collapsing them away: MySQL requires
+    // the explicit DEFAULT (expr) form for BLOB/TEXT/JSON/GEOMETRY columns, even
+    // when expr is a plain literal, so losing this wrapper here would make it
+    // impossible for the generator to tell DEFAULT 'foo' and DEFAULT ('foo') apart.
+    $$ = &ParenExpr{Expr: $2}
+  }
+| default_value_expression AT TIME ZONE default_value_expression %prec AT
+  {
+    $$ = &AtTimeZoneExpr{Expr: $1, Zone: $5}
   }
 
 srid_definition:
@@ -3778,11 +4740,11 @@ domain_constraint:
     $$.collation = ""
     $$.checks = nil
   }
-| COLLATE sql_id
+| COLLATE collation_name
   {
     $$.defaultDef = nil
     $$.notNull = false
-    $$.collation = $2.Name
+    $$.collation = $2
     $$.checks = nil
   }
 | CHECK '(' expression ')'
@@ -3821,18 +4783,83 @@ function_args:
   }
 
 function_arg:
-  sql_id column_type
+  function_arg_mode_opt sql_id column_type array_opt function_arg_default_opt
   {
+    typeStr := $3.Type
+    // The timezone flag is part of the type name, and the return type is
+    // derived from it when RETURNS is omitted, so it must not be dropped.
+    if $3.Timezone {
+      typeStr += " with time zone"
+    }
+    if bool($4) {
+      typeStr += "[]"
+    }
     $$ = FunctionArg{
-      Name: $1,
-      Type: $2.Type,
+      Mode:    $1,
+      Name:    $2,
+      Type:    typeStr,
+      Default: $5,
     }
   }
-| column_type
+| function_arg_mode_opt column_type array_opt function_arg_default_opt
   {
-    $$ = FunctionArg{
-      Type: $1.Type,
+    typeStr := $2.Type
+    if $2.Timezone {
+      typeStr += " with time zone"
     }
+    if bool($3) {
+      typeStr += "[]"
+    }
+    $$ = FunctionArg{
+      Mode:    $1,
+      Type:    typeStr,
+      Default: $4,
+    }
+  }
+
+function_arg_mode_opt:
+  {
+    $$ = ""
+  }
+| IN
+  {
+    $$ = "IN"
+  }
+| OUT
+  {
+    $$ = "OUT"
+  }
+| INOUT
+  {
+    $$ = "INOUT"
+  }
+| VARIADIC
+  {
+    $$ = "VARIADIC"
+  }
+
+function_arg_default_opt:
+  {
+    $$ = nil
+  }
+| DEFAULT expression
+  {
+    $$ = $2
+  }
+| '=' expression
+  {
+    $$ = $2
+  }
+
+/* PostgreSQL derives the return type from the OUT/INOUT parameters when RETURNS
+   is omitted, so the clause is optional. */
+returns_opt:
+  {
+    $$ = ""
+  }
+| RETURNS function_return_type
+  {
+    $$ = $2
   }
 
 function_return_type:
@@ -3840,7 +4867,7 @@ function_return_type:
   {
     $$ = "TRIGGER"
   }
-| column_type
+| column_type array_opt
   {
     // Handle timestamp/time with time zone types
     if $1.Timezone {
@@ -3848,18 +4875,24 @@ function_return_type:
     } else {
       $$ = $1.Type
     }
+    if bool($2) {
+      $$ += "[]"
+    }
   }
 | TABLE '(' function_table_columns ')'
   {
     $$ = "TABLE"
   }
-| SETOF column_type
+| SETOF column_type array_opt
   {
     // Handle timestamp/time with time zone types in SETOF
     if $2.Timezone {
       $$ = "SETOF " + $2.Type + " with time zone"
     } else {
       $$ = "SETOF " + $2.Type
+    }
+    if bool($3) {
+      $$ += "[]"
     }
   }
 
@@ -3981,6 +5014,14 @@ set_value:
 
 character_cast_opt:
   /* empty */ %prec EMPTY_EXPR { $$ = nil }
+| TYPECAST BPCHAR '(' INTEGRAL ')' character_cast_opt
+  {
+    if $6 != nil {
+      $$ = $6
+    } else {
+      $$ = &ConvertType{Type: "character", Length: NewIntVal($4)}
+    }
+  }
 | TYPECAST BPCHAR character_cast_opt
   {
     // Return the innermost type for chained casts like ::bpchar::text
@@ -3991,17 +5032,47 @@ character_cast_opt:
       $$ = &ConvertType{Type: $2}
     }
   }
+| TYPECAST ID '.' keyword_convert_type array_opt character_cast_opt
+  {
+    if $6 != nil {
+      $$ = $6
+    } else {
+      t, err := qualifiedKeywordType(yylex, $2, $4)
+      if err != nil {
+        return abortParse(yylex, err.Error())
+      }
+      $$ = arrayCastType(t, $5)
+    }
+  }
 | TYPECAST column_type array_opt character_cast_opt
   {
     // Return the innermost type for chained casts like ::varchar::text
     if $4 != nil {
       $$ = $4
     } else {
+      // A type of pg_catalog is named as PostgreSQL writes it
       typeName := $2.Type
+      if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
+        typeName = PostgresTypeName(base)
+      } else if !strings.Contains(typeName, ".") {
+        typeName = PostgresTypeName(typeName)
+      }
+      // The time zone follows the precision, as in timestamp(3) with time zone
+      timeZone := ""
+      if base, ok := strings.CutSuffix(typeName, " with time zone"); ok {
+        typeName, timeZone = base, " with time zone"
+      }
       if $3 {
         typeName = typeName + "[]"
       }
-      $$ = &ConvertType{Type: typeName}
+      $$ = &ConvertType{Type: typeName, Length: $2.Length, Scale: $2.Scale, TimeZone: timeZone}
+      if $$.Length == nil {
+        // bit(n) keeps its length as a display width
+        $$.Length = $2.DisplayWidth
+      }
+      if $2.Timezone {
+        $$.TimeZone = " with time zone"
+      }
     }
   }
 
@@ -4045,6 +5116,20 @@ float_type_spec:
 decimal_type_keyword:
   DECIMAL
 | NUMERIC
+
+// Type names usable in the PostgreSQL typed-literal syntax `<type> '<value>'`
+// (e.g. numeric '1.5', int '1', boolean 'true'). Temporal types (date/time/
+// timestamp/interval) have their own dedicated rules.
+numeric_bool_literal_type:
+  int_type_keyword
+| float_type_keyword
+| decimal_type_keyword
+| DOUBLE PRECISION
+  {
+    $$ = $1 + " " + $2
+  }
+| BOOL
+| BOOLEAN
 
 decimal_type_spec:
   decimal_type_keyword decimal_length_opt
@@ -4176,6 +5261,10 @@ char_type:
   {
     $$ = ColumnType{Type: $1, Length: $2, Charset: $3, Collate: $4}
   }
+| BIT VARYING length_opt
+  {
+    $$ = ColumnType{Type: $1 + " " + $2, Length: $3}
+  }
 | NVARCHAR max_length_opt charset_opt collate_opt
   {
     $$ = ColumnType{Type: $1, Length: $2, Charset: $3, Collate: $4}
@@ -4270,12 +5359,12 @@ char_type:
   }
 | ENUM '(' enum_values ')' charset_opt collate_opt
   {
-    $$ = ColumnType{Type: $1, EnumValues: $3, Charset: $5, Collate: $6}
+    $$ = ColumnType{Type: $1, EnumValues: $3, Charset: $5, Collate: $6, EnumBackslashEscapes: backslashEscapes(yylex)}
   }
 // need set_values / SetValues ?
 | SET '(' enum_values ')' charset_opt collate_opt
   {
-    $$ = ColumnType{Type: $1, EnumValues: $3, Charset: $5, Collate: $6}
+    $$ = ColumnType{Type: $1, EnumValues: $3, Charset: $5, Collate: $6, EnumBackslashEscapes: backslashEscapes(yylex)}
   }
 
 varying_opt:
@@ -4291,6 +5380,16 @@ spatial_type:
   GEOMETRY
   {
     $$ = ColumnType{Type: $1}
+  }
+| GEOMETRY '(' type_modifier_list ')'
+  {
+    // PostGIS constrains a geometry column with a modifier that names a shape
+    // and, optionally, an SRID: geometry(Point,4326).
+    columnType, err := typeWithModifier(yylex, ColumnType{Type: $1}, $3)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = columnType
   }
 | POINT
   {
@@ -4340,6 +5439,49 @@ enum_values:
     $$ = append($1, $3)
   }
 
+type_modifier_list:
+  type_modifier
+  {
+    $$ = $1
+  }
+| type_modifier_list ',' type_modifier
+  {
+    $$ = $1 + "," + $3
+  }
+
+type_modifier:
+  sql_id
+  {
+    // PostgreSQL downcases an unquoted identifier, and the pgquery parser
+    // reports it downcased, so do the same here to keep both parsers in step.
+    // A quoted one keeps its spelling, as PostgreSQL does.
+    if $1.Quoted {
+      $$ = $1.Name
+    } else {
+      $$ = strings.ToLower($1.Name)
+    }
+  }
+| INTEGRAL
+  {
+    $$ = string($1)
+  }
+| spatial_keyword
+  {
+    // A shape name such as Point or MultiPolygon is a keyword of its own in this
+    // grammar, so it does not reach the sql_id case above.
+    $$ = strings.ToLower($1)
+  }
+
+spatial_keyword:
+  GEOMETRY
+| POINT
+| LINESTRING
+| POLYGON
+| GEOMETRYCOLLECTION
+| MULTIPOINT
+| MULTILINESTRING
+| MULTIPOLYGON
+
 length_opt:
   {
     $$ = nil
@@ -4360,9 +5502,9 @@ max_length_opt:
 | '(' ID ')'
   {
     if !strings.EqualFold($2.Name, "max") {
-      yylex.Error(fmt.Sprintf("syntax error around '%s'", $2.Name))
+      return abortParse(yylex, fmt.Sprintf("syntax error around '%s'", $2.Name))
     }
-    $$ = NewStrVal($2.Name)
+    $$ = newStrVal(yylex, $2.Name)
   }
 
 
@@ -4411,6 +5553,27 @@ array_opt:
     $$ = BoolVal(true)
   }
 
+/*
+ * Unlike array_opt, this only accepts the ARRAY keyword, not array_brackets.
+ * CAST(expr AS type ARRAY) is MySQL's multi-valued index syntax; CAST(expr
+ * AS type[]) is a distinct PostgreSQL array cast that must keep going
+ * through convert_type's existing `Type + "[]"` representation (see the
+ * simple_convert_type/TYPECAST rules) instead of being folded into this
+ * flag, or it would round-trip as "... ARRAY" and lose the "[]" spelling.
+ */
+cast_array_opt:
+  {
+    $$ = BoolVal(false)
+  }
+| ARRAY
+  {
+    $$ = BoolVal(true)
+  }
+| array_brackets
+  {
+    $$ = BoolVal(true)
+  }
+
 /* Handles [], [][], [][][], etc. - PostgreSQL treats all as equivalent */
 array_brackets:
   '[' ']'
@@ -4434,6 +5597,14 @@ charset_opt:
   {
     $$ = $3
   }
+| CHARSET ID
+  {
+    $$ = $2.Name
+  }
+| CHARSET BINARY
+  {
+    $$ = $2
+  }
 
 collate_opt:
   /* empty */ %prec LOWER_THAN_COLLATE
@@ -4444,9 +5615,54 @@ collate_opt:
   {
     $$ = $1 // Set pseudo collation "binary" for BINARY attribute (deprecated in future MySQL versions)
   }
-| COLLATE ID
+| COLLATE collation_name
   {
-    $$ = $2.Name
+    $$ = $2
+  }
+
+// COLLATE right after a type that has no collate_opt of its own, e.g. SQL Server's sysname and ntext
+type_collate_opt:
+  /* empty */ %prec LOWER_THAN_COLLATE
+  {
+    $$ = ""
+  }
+| COLLATE collation_name
+  {
+    $$ = $2
+  }
+
+// PostgreSQL folds an unquoted collation name to lower case, and pg_catalog holds the built-in ones
+// collate_after_constraints rejects COLLATE after other column constraints in SQL Server. It is
+// reduced right after the collation's first name, before the parser reads ahead, so that the error
+// points at that name.
+collate_after_constraints:
+  {
+    if yylex.(*Tokenizer).mode == ParserModeMssql {
+      return abortParse(yylex, "COLLATE must come right after the data type")
+    }
+  }
+
+collation_name_qualified_opt:
+  {
+    $$ = ""
+  }
+| '.' ID
+  {
+    $$ = collationNamePart(yylex, $2)
+  }
+
+collation_name:
+  ID
+  {
+    $$ = collationNamePart(yylex, $1)
+  }
+| ID '.' ID
+  {
+    $$ = collationNamePart(yylex, $1) + "." + collationNamePart(yylex, $3)
+  }
+| STRING
+  {
+    $$ = collationNamePart(yylex, NewIdent($1, true))
   }
 
 index_definition:
@@ -4491,7 +5707,15 @@ mssql_index_option_list:
 index_option:
   USING ID
   {
-    $$ = &IndexOption{Name: $1, Value: NewStrVal($2.Name)}
+    $$ = &IndexOption{Name: $1, Value: newStrVal(yylex, $2.Name)}
+  }
+/* HASH is a reserved token (used by PARTITION BY HASH) but MariaDB allows it
+ * inline as an index_type after USING, e.g. UNIQUE KEY k (k) USING HASH.
+ * Without this rule, the lexer emits the HASH token instead of an ID and the
+ * generic `USING ID` rule no longer matches. Regression introduced in #1036. */
+| USING HASH
+  {
+    $$ = &IndexOption{Name: $1, Value: NewStrVal(strings.ToUpper($2))}
   }
 | KEY_BLOCK_SIZE equal_opt INTEGRAL
   {
@@ -4500,11 +5724,11 @@ index_option:
   }
 | COMMENT_KEYWORD STRING
   {
-    $$ = &IndexOption{Name: $1, Value: NewStrVal($2)}
+    $$ = &IndexOption{Name: $1, Value: newStrVal(yylex, $2)}
   }
 | WITH PARSER sql_id
   {
-    $$ = &IndexOption{Name: $2, Value: NewStrVal($3.Name)}
+    $$ = &IndexOption{Name: $2, Value: newStrVal(yylex, $3.Name)}
   }
 | PAD_INDEX '=' on_off
   {
@@ -4516,7 +5740,7 @@ index_option:
   }
 | FILLFACTOR '=' STRING
   {
-    $$ = &IndexOption{Name: $1, Value: NewStrVal($3)}
+    $$ = &IndexOption{Name: $1, Value: newStrVal(yylex, $3)}
   }
 | IGNORE_DUP_KEY '=' on_off
   {
@@ -4548,7 +5772,7 @@ index_option:
   }
 | M '=' STRING
   {
-    $$ = &IndexOption{Name: $1, Value: NewStrVal($3)}
+    $$ = &IndexOption{Name: $1, Value: newStrVal(yylex, $3)}
   }
 | ID '=' vector_option_value
   {
@@ -4580,11 +5804,11 @@ on_off:
 index_distance_option_value:
   EUCLIDEAN
   {
-    $$ = NewStrVal($1)
+    $$ = newStrVal(yylex, $1)
   }
 | COSINE
   {
-    $$ = NewStrVal($1)
+    $$ = newStrVal(yylex, $1)
   }
 
 vector_option_value:
@@ -4598,7 +5822,7 @@ vector_option_value:
   }
 | STRING
   {
-    $$ = NewStrVal($1)
+    $$ = newStrVal(yylex, $1)
   }
 
 // for MSSQL
@@ -4636,7 +5860,7 @@ index_info:
   {
     $$ = &IndexInfo{Type: $1 + " " + $2, Name: NewIdent("", false), Vector: true}
   }
-| VECTOR KEY ID
+| VECTOR key_kw ID
   {
     $$ = &IndexInfo{Type: $1 + " " + $2, Name: $3, Vector: true}
   }
@@ -4704,19 +5928,19 @@ index_column:
   {
     $$ = IndexColumn{Column: NewIdent($1, false), Length: $2, Direction: $3, NullsOrdering: $4}
   }
-| sql_id COLLATE charset asc_desc_opt nulls_ordering_opt
+| sql_id COLLATE collation_name asc_desc_opt nulls_ordering_opt
   {
     $$ = IndexColumn{Column: $1, Collation: $3, Direction: $4, NullsOrdering: $5}
   }
-| non_reserved_keyword COLLATE charset asc_desc_opt nulls_ordering_opt
+| non_reserved_keyword COLLATE collation_name asc_desc_opt nulls_ordering_opt
   {
     $$ = IndexColumn{Column: NewIdent($1, false), Collation: $3, Direction: $4, NullsOrdering: $5}
   }
-| col_name_keyword COLLATE charset asc_desc_opt nulls_ordering_opt
+| col_name_keyword COLLATE collation_name asc_desc_opt nulls_ordering_opt
   {
     $$ = IndexColumn{Column: NewIdent($1, false), Collation: $3, Direction: $4, NullsOrdering: $5}
   }
-| type_func_name_keyword COLLATE charset asc_desc_opt nulls_ordering_opt
+| type_func_name_keyword COLLATE collation_name asc_desc_opt nulls_ordering_opt
   {
     $$ = IndexColumn{Column: NewIdent($1, false), Collation: $3, Direction: $4, NullsOrdering: $5}
   }
@@ -4740,9 +5964,21 @@ index_column:
   {
     $$ = IndexColumn{Expression: $2, Direction: $4, NullsOrdering: $5}
   }
+| '(' expression ')' operator_class asc_desc_opt nulls_ordering_opt
+  {
+    $$ = IndexColumn{Expression: $2, OperatorClass: $4, Direction: $5, NullsOrdering: $6}
+  }
 | function_call_generic asc_desc_opt nulls_ordering_opt
   {
     $$ = IndexColumn{Expression: $1, Direction: $2, NullsOrdering: $3}
+  }
+| function_call_generic operator_class asc_desc_opt nulls_ordering_opt
+  {
+    $$ = IndexColumn{Expression: $1, OperatorClass: $2, Direction: $3, NullsOrdering: $4}
+  }
+| sql_id AT TIME ZONE value_expression asc_desc_opt nulls_ordering_opt %prec AT
+  {
+    $$ = IndexColumn{Expression: &AtTimeZoneExpr{Expr: &ColName{Name: $1}, Zone: $5}, Direction: $6, NullsOrdering: $7}
   }
 | sql_id WITHOUT OVERLAPS
   {
@@ -4771,11 +6007,7 @@ index_column:
 
 // https://www.postgresql.org/docs/9.5/brin-builtin-opclasses.html
 operator_class:
-  TEXT_PATTERN_OPS
-  {
-    $$ = $1
-  }
-| sql_id
+  sql_id
   {
     $$ = $1.Name
   }
@@ -4821,7 +6053,7 @@ foreign_key_definition:
   }
 
 foreign_key_without_options:
-  CONSTRAINT sql_id_opt FOREIGN KEY sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')'
+  CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')' match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       ConstraintName: $2,
@@ -4829,20 +6061,22 @@ foreign_key_without_options:
       IndexColumns: $7,
       ReferenceName: $10,
       ReferenceColumns: $12,
+      Match: $14,
     }
   }
 /* For SQLite3 // SQLite Syntax: table-constraint https://www.sqlite.org/syntax/table-constraint.html */
-| FOREIGN KEY sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')'
+| FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')' match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       IndexName: $3,
       IndexColumns: $5,
       ReferenceName: $8,
       ReferenceColumns: $10,
+      Match: $12,
     }
   }
 /* PostgreSQL 18+ temporal FK: FOREIGN KEY (col, PERIOD range_col) REFERENCES ... (col, PERIOD range_col) */
-| CONSTRAINT sql_id_opt FOREIGN KEY sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')'
+| CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')' match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       ConstraintName: $2,
@@ -4851,9 +6085,10 @@ foreign_key_without_options:
       ReferenceName: $13,
       ReferenceColumns: append($15, $18),
       Period: true,
+      Match: $20,
     }
   }
-| FOREIGN KEY sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')'
+| FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')' match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       IndexName: $3,
@@ -4861,6 +6096,7 @@ foreign_key_without_options:
       ReferenceName: $11,
       ReferenceColumns: append($13, $16),
       Period: true,
+      Match: $18,
     }
   }
 
@@ -4904,46 +6140,52 @@ match_type_opt:
   }
 
 primary_key_definition:
-  CONSTRAINT sql_id PRIMARY KEY clustered_opt '(' index_column_list ')' index_option_opt index_partition_opt
+  CONSTRAINT sql_id PRIMARY key_kw clustered_opt '(' index_column_list ')' include_columns_opt index_option_opt index_partition_opt
   {
     $$ = &IndexDefinition{
       Info: &IndexInfo{Type: $3 + " " + $4, Name: $2, Primary: true, Unique: true, Clustered: $5},
       Columns: $7,
-      Options: $9,
-      Partition: $10,
+      Included: $9,
+      Options: $10,
+      Partition: $11,
     }
   }
 /* For SQLite3 // SQLite Syntax: table-constraint https://www.sqlite.org/syntax/table-constraint.html */
-| PRIMARY KEY clustered_opt '(' index_column_list ')' index_option_opt index_partition_opt
+| PRIMARY key_kw clustered_opt '(' index_column_list ')' include_columns_opt index_option_opt index_partition_opt
   {
     $$ = &IndexDefinition{
       Info: &IndexInfo{Type: $1 + " " + $2, Name: NewIdent("PRIMARY", false), Primary: true, Unique: true, Clustered: $3},
       Columns: $5,
-      Options: $7,
-      Partition: $8,
+      Included: $7,
+      Options: $8,
+      Partition: $9,
     }
   }
 
 unique_definition:
-  CONSTRAINT sql_id UNIQUE clustered_opt '(' index_column_list ')' index_option_opt index_partition_opt deferrable_opt initially_deferred_opt
+  CONSTRAINT sql_id UNIQUE clustered_opt nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt index_option_opt index_partition_opt deferrable_opt initially_deferred_opt
   {
     $$ = &IndexDefinition{
       Info: &IndexInfo{Type: $3, Name: $2, Primary: false, Unique: true, Clustered: $4},
-      Columns: $6,
-      Options: $8,
-      Partition: $9,
-      ConstraintOptions: &ConstraintOptions{Deferrable: bool($10), InitiallyDeferred: bool($11)},
+      Columns: $7,
+      NullsNotDistinct: bool($5),
+      Included: $9,
+      Options: $10,
+      Partition: $11,
+      ConstraintOptions: &ConstraintOptions{Deferrable: $12 != nil && bool(*$12), InitiallyDeferred: $13 != nil && bool(*$13)},
     }
   }
 /* For PostgreSQL and SQLite3 */
-| UNIQUE clustered_opt '(' index_column_list ')' index_option_opt index_partition_opt deferrable_opt initially_deferred_opt
+| UNIQUE clustered_opt nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt index_option_opt index_partition_opt deferrable_opt initially_deferred_opt
   {
     $$ = &IndexDefinition{
       Info: &IndexInfo{Type: $1, Primary: false, Unique: true, Clustered: $2},
-      Columns: $4,
-      Options: $6,
-      Partition: $7,
-      ConstraintOptions: &ConstraintOptions{Deferrable: bool($8), InitiallyDeferred: bool($9)},
+      Columns: $5,
+      NullsNotDistinct: bool($3),
+      Included: $7,
+      Options: $8,
+      Partition: $9,
+      ConstraintOptions: &ConstraintOptions{Deferrable: $10 != nil && bool(*$10), InitiallyDeferred: $11 != nil && bool(*$11)},
     }
   }
 
@@ -5044,36 +6286,48 @@ not_for_replication_opt:
 deferrable_clause:
   DEFERRABLE
   {
-    $$ = BoolVal(true)
+    $$ = NewBoolVal(true)
   }
 | NOT DEFERRABLE
   {
-    $$ = BoolVal(false)
+    $$ = NewBoolVal(false)
   }
 
 initially_clause:
   INITIALLY IMMEDIATE
   {
-    $$ = BoolVal(false)
+    $$ = NewBoolVal(false)
   }
 | INITIALLY DEFERRED
   {
-    $$ = BoolVal(true)
+    $$ = NewBoolVal(true)
   }
 
 deferrable_option:
   deferrable_clause
   {
-    $$ = ConstraintOptions{Deferrable: bool($1), InitiallyDeferred: false}
+    $$ = ConstraintOptions{Deferrable: bool(*$1), InitiallyDeferred: false}
   }
 | deferrable_clause initially_clause
   {
-    $$ = ConstraintOptions{Deferrable: bool($1), InitiallyDeferred: bool($2)}
+    $$ = ConstraintOptions{Deferrable: bool(*$1), InitiallyDeferred: bool(*$2)}
   }
 | initially_clause
   {
     // Per PostgreSQL, INITIALLY DEFERRED implies DEFERRABLE, INITIALLY IMMEDIATE implies NOT DEFERRABLE
-    $$ = ConstraintOptions{Deferrable: bool($1), InitiallyDeferred: bool($1)}
+    $$ = ConstraintOptions{Deferrable: bool(*$1), InitiallyDeferred: bool(*$1)}
+  }
+
+// CREATE CONSTRAINT TRIGGER's deferrable clause, unlike a table constraint's, is optional
+// (defaults to NOT DEFERRABLE when omitted).
+trigger_deferrable_opt:
+  /* empty */
+  {
+    $$ = ConstraintOptions{Deferrable: false, InitiallyDeferred: false}
+  }
+| deferrable_option
+  {
+    $$ = $1
   }
 
 fk_defer_opts:
@@ -5126,33 +6380,43 @@ sql_id_list:
 privilege:
   reserved_sql_id
   {
-    $$ = $1
+    $$ = NewPrivilege($1.Name, nil)
+  }
+/* USAGE etc. map to UNUSED; accept them as privilege names (GRANT USAGE ON SEQUENCE) */
+| UNUSED
+  {
+    $$ = NewPrivilege($1, nil)
+  }
+/* Column-level privilege: GRANT SELECT (col1, col2) ON TABLE ... */
+| reserved_sql_id '(' sql_id_list ')'
+  {
+    $$ = NewPrivilege($1.Name, $3)
   }
 | ALL
   {
-    $$ = NewIdent($1, false)
+    $$ = NewPrivilege($1, nil)
   }
 | ALL PRIVILEGES
   {
-    $$ = NewIdent("ALL", false)
+    $$ = NewPrivilege("ALL", nil)
   }
 | REFERENCES
   {
-    $$ = NewIdent($1, false)
+    $$ = NewPrivilege($1, nil)
   }
 | TRIGGER
   {
-    $$ = NewIdent($1, false)
+    $$ = NewPrivilege($1, nil)
   }
 | TRUNCATE
   {
-    $$ = NewIdent($1, false)
+    $$ = NewPrivilege($1, nil)
   }
 
 privilege_list:
   privilege
   {
-    $$ = []Ident{$1}
+    $$ = []Privilege{$1}
   }
 | privilege_list ',' privilege
   {
@@ -5183,6 +6447,9 @@ grantee_list:
 // rather than explicitly parsing the various keywords for table options,
 // just accept any number of keywords, IDs, strings, numbers, and '='
 table_option_list:
+  /* STRICT/WITHOUT are non-reserved keywords, so after ')' they could also start
+   * a "table_opt_name = value" option. Shift them as sqlite3_table_opt instead. */
+  %prec LOWER_THAN_WITH
   {
     $$ = map[string]string{}
   }
@@ -5237,7 +6504,7 @@ table_opt_value:
   }
 | STRING
   {
-    $$ = "'" + $1 + "'"
+    $$ = QuoteString($1, backslashEscapes(yylex))
   }
 | INTEGRAL
   {
@@ -5382,9 +6649,26 @@ as_ci_opt:
   {
     $$ = $1
   }
-| AS col_alias
+| AS col_label
   {
     $$ = $2
+  }
+
+// col_label: names allowed after AS, which include type and function names that PostgreSQL
+// uses as default output names, as in "SELECT (1)::text AS text"
+col_label:
+  col_alias
+| type_func_name_keyword
+  {
+    $$ = NewIdent($1, false)
+  }
+| TEXT
+  {
+    $$ = NewIdent($1, false)
+  }
+| INTERVAL
+  {
+    $$ = NewIdent($1, false)
   }
 
 col_alias:
@@ -5472,13 +6756,61 @@ table_factor:
   {
     $$ = &AliasedTableExpr{Expr: $3, As: $6, Columns: $8}
   }
-| subquery as_opt table_id
+| subquery as_opt table_id table_column_list_opt
   {
-    $$ = &AliasedTableExpr{Expr:$1, As: $3}
+    $$ = &AliasedTableExpr{Expr:$1, As: $3, Columns: $4}
+  }
+| LATERAL subquery as_opt table_id table_column_list_opt
+  {
+    $$ = &AliasedTableExpr{Expr:$2, As: $4, Columns: $5, Lateral: true}
+  }
+| table_function with_ordinality_opt as_opt_id table_column_list_opt
+  {
+    expr, err := newTableFunctionExpr($1, $2, $3, $4, false)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = expr
+  }
+| LATERAL table_function with_ordinality_opt as_opt_id table_column_list_opt
+  {
+    expr, err := newTableFunctionExpr($2, $3, $4, $5, true)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = expr
   }
 | '(' table_references ')'
   {
     $$ = &ParenTableExpr{Exprs: $2}
+  }
+
+with_ordinality_opt:
+  {
+    $$ = false
+  }
+| WITH_ORDINALITY ID
+  {
+    $$ = true
+  }
+
+table_column_list_opt:
+  {
+    $$ = nil
+  }
+| '(' column_list ')'
+  {
+    $$ = $2
+  }
+
+table_function:
+  ID '(' select_expression_list_opt ')'
+  {
+    $$ = &FuncExpr{Name: $1, Exprs: $3}
+  }
+| table_id '.' reserved_table_id '(' select_expression_list_opt ')'
+  {
+    $$ = &FuncExpr{Qualifier: $1, Name: $3, Exprs: $5}
   }
 
 openjson_with_opt:
@@ -5756,17 +7088,69 @@ index_hint_list:
   {
     $$ = nil
   }
-| USE INDEX '(' column_list ')'
+| index_hint_list index_hint
   {
-    $$ = &IndexHints{Type: UseStr, Indexes: $4}
+    $$ = append($1, $2)
   }
-| IGNORE INDEX '(' column_list ')'
+
+index_hint:
+  USE index_or_key index_hint_for_opt '(' index_hint_name_list_opt ')'
   {
-    $$ = &IndexHints{Type: IgnoreStr, Indexes: $4}
+    $$ = &IndexHint{Type: UseStr, For: $3, Indexes: $5}
   }
-| FORCE INDEX '(' column_list ')'
+| IGNORE index_or_key index_hint_for_opt '(' index_hint_name_list ')'
   {
-    $$ = &IndexHints{Type: ForceStr, Indexes: $4}
+    $$ = &IndexHint{Type: IgnoreStr, For: $3, Indexes: $5}
+  }
+| FORCE index_or_key index_hint_for_opt '(' index_hint_name_list ')'
+  {
+    $$ = &IndexHint{Type: ForceStr, For: $3, Indexes: $5}
+  }
+
+index_hint_for_opt:
+  {
+    $$ = ""
+  }
+| FOR JOIN
+  {
+    $$ = "for join "
+  }
+| FOR ORDER BY
+  {
+    $$ = "for order by "
+  }
+| FOR GROUP BY
+  {
+    $$ = "for group by "
+  }
+
+index_hint_name_list_opt:
+  {
+    $$ = nil
+  }
+| index_hint_name_list
+  {
+    $$ = $1
+  }
+
+index_hint_name_list:
+  index_hint_name
+  {
+    $$ = []Ident{$1}
+  }
+| index_hint_name_list ',' index_hint_name
+  {
+    $$ = append($1, $3)
+  }
+
+index_hint_name:
+  reserved_sql_id
+  {
+    $$ = $1
+  }
+| PRIMARY
+  {
+    $$ = NewIdent("PRIMARY", false)
   }
 
 where_expression_opt:
@@ -5914,10 +7298,6 @@ condition:
 | COLUMNS_UPDATED '(' ')'
   {
     $$ = &UpdateFuncExpr{Name: nil}
-  }
-| '(' condition ')'
-  {
-    $$ = &ParenExpr{Expr: $2}
   }
 
 is_suffix:
@@ -6088,6 +7468,10 @@ value_expression:
   {
     $$ = &BinaryExpr{Left: $1, Operator: PlusStr, Right: $3}
   }
+| value_expression CONCAT value_expression
+  {
+    $$ = &ConcatExpr{Left: $1, Right: $3}
+  }
 | value_expression '-' value_expression
   {
     $$ = &BinaryExpr{Left: $1, Operator: MinusStr, Right: $3}
@@ -6184,37 +7568,29 @@ value_expression:
     // will be non-trivial because of grammar conflicts.
     $$ = &IntervalExpr{Expr: $2}
   }
-| INTERVAL value_expression sql_id
+| INTERVAL value_expression interval_unit
   {
     // This rule prevents the usage of INTERVAL
     // as a function. If support is needed for that,
     // we'll need to revisit this. The solution
     // will be non-trivial because of grammar conflicts.
-    $$ = &IntervalExpr{Expr: $2, Unit: $3.Name}
+    $$ = &IntervalExpr{Expr: $2, Unit: $3}
   }
-| DATE STRING
+| typed_literal
   {
-    $$ = &TypedLiteral{Type: "date", Value: NewStrVal($2)}
-  }
-| TIME STRING
-  {
-    $$ = &TypedLiteral{Type: "time", Value: NewStrVal($2)}
-  }
-| TIMESTAMP STRING
-  {
-    $$ = &TypedLiteral{Type: "timestamp", Value: NewStrVal($2)}
+    $$ = $1
   }
 | value_expression TYPECAST simple_convert_type array_opt
   {
-    t := $3
-    if $4 {
-      t = &ConvertType{Type: t.Type + "[]", Length: t.Length, Scale: t.Scale}
-    }
-    $$ = &CastExpr{Expr: $1, Type: t}
+    $$ = &CastExpr{Expr: $1, Type: arrayCastType($3, $4)}
   }
-| value_expression TYPECAST DOUBLE PRECISION
+| value_expression TYPECAST DOUBLE PRECISION array_opt
   {
-    $$ = &CastExpr{Expr: $1, Type: &ConvertType{Type: "double precision"}}
+    t := "double precision"
+    if $5 {
+      t += "[]"
+    }
+    $$ = &CastExpr{Expr: $1, Type: &ConvertType{Type: t}}
   }
 | value_expression TYPECAST TIMESTAMP WITH TIME ZONE
   {
@@ -6231,6 +7607,10 @@ value_expression:
 | value_expression TYPECAST TIME WITHOUT TIME ZONE
   {
     $$ = &CastExpr{Expr: $1, Type: &ConvertType{Type: "time without time zone"}}
+  }
+| value_expression AT TIME ZONE value_expression %prec AT
+  {
+    $$ = &AtTimeZoneExpr{Expr: $1, Zone: $5}
   }
 | subquery '.' col_alias '(' expression_list ')'
   {
@@ -6258,10 +7638,6 @@ function_call_generic:
   {
     $$ = &FuncExpr{Name: $1}
   }
-| sql_id '(' select_expression_list ')'
-  {
-    $$ = &FuncExpr{Name: $1, Exprs: $3}
-  }
 | sql_id '(' DISTINCT select_expression_list ')'
   {
     $$ = &FuncExpr{Name: $1, Distinct: true, Exprs: $4}
@@ -6269,6 +7645,10 @@ function_call_generic:
 | sql_id '(' select_expression_list ')' WITHIN GROUP '(' ORDER BY order_list ')'
   {
     $$ = &FuncExpr{Name: $1, Exprs: $3, WithinGroup: $10}
+  }
+| sql_id '(' ')' WITHIN GROUP '(' ORDER BY order_list ')'
+  {
+    $$ = &FuncExpr{Name: $1, WithinGroup: $9}
   }
 | sql_id '(' ')' OVER '(' window_spec ')'
   {
@@ -6317,9 +7697,17 @@ function_call_keyword:
   {
     $$ = &ConvertExpr{Action: Type1stStr, Type: $3, Expr: $5, Style: $7}
    }
-| CAST '(' expression AS convert_type ')'
+| CAST '(' expression AS convert_type cast_array_opt ')'
   {
+    $5.Array = $6
     $$ = &ConvertExpr{Action: CastStr, Expr: $3, Type: $5}
+  }
+| CAST '(' expression AS named_convert_type array_opt ')'
+  {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "syntax error")
+    }
+    $$ = &ConvertExpr{Action: CastStr, Expr: $3, Type: arrayCastType($5, $6)}
   }
 | TRY_CAST '(' expression AS convert_type ')'
   {
@@ -6328,6 +7716,14 @@ function_call_keyword:
 | TRIM '(' expression FROM expression ')'
   {
     $$ = &TrimExpr{TrimChar: $3, String: $5}
+  }
+| TRIM '(' trim_direction FROM expression ')'
+  {
+    $$ = &TrimExpr{Direction: $3, String: $5}
+  }
+| TRIM '(' trim_direction expression FROM expression ')'
+  {
+    $$ = &TrimExpr{Direction: $3, TrimChar: $4, String: $6}
   }
 | TRIM '(' expression ')'
   {
@@ -6421,6 +7817,18 @@ function_call_keyword:
 | YEAR '(' select_expression_list ')'
   {
     $$ = &FuncExpr{Name: NewIdent("year", false), Exprs: $3}
+  }
+
+trim_direction:
+  UNUSED
+  {
+    direction := strings.ToLower($1)
+    switch direction {
+    case "both", "leading", "trailing":
+      $$ = direction
+    default:
+      return abortParse(yylex, fmt.Sprintf("invalid TRIM direction %q", $1))
+    }
   }
 
 /*
@@ -6532,6 +7940,17 @@ extract_field:
     $$ = $1
   }
 
+// YEAR is a reserved token; other units (day/hour/...) already lex as ID. Mirrors extract_field.
+interval_unit:
+  sql_id
+  {
+    $$ = $1.Name
+  }
+| YEAR
+  {
+    $$ = $1
+  }
+
 match_option:
   /* empty */
   {
@@ -6576,6 +7995,10 @@ convert_type:
 | CHAR length_opt charset_opt
   {
     $$ = &ConvertType{Type: $1, Length: $2, Charset: $3, Operator: CharacterSetStr}
+    if $2 == nil && yylex.(*Tokenizer).mode == ParserModePostgres {
+      // char has a length of 1 in PostgreSQL, as in a cast written with ::
+      $$ = withImplicitLength($$)
+    }
   }
 | CHAR length_opt ID
   {
@@ -6642,6 +8065,9 @@ convert_type:
 | int_type_keyword length_opt
   {
     $$ = &ConvertType{Type: $1, Length: $2}
+    if $2 == nil && strings.EqualFold($1, "bit") && yylex.(*Tokenizer).mode == ParserModePostgres {
+      $$ = withImplicitLength($$)
+    }
   }
 | DATETIME2 length_opt
   {
@@ -6681,6 +8107,45 @@ convert_type:
   }
 
 simple_convert_type:
+  keyword_convert_type
+| named_convert_type
+
+// named_convert_type is a type written as a name rather than a keyword
+named_convert_type:
+  sql_id
+  {
+    $$ = &ConvertType{Type: castTypeName(yylex, $1)}
+  }
+| sql_id '(' INTEGRAL ')'
+  {
+    $$ = castTypeWithLength(castTypeName(yylex, $1), NewIntVal($3))
+  }
+| sql_id '.' sql_id
+  {
+    if IsPgCatalog($1) {
+      $$ = &ConvertType{Type: castTypeName(yylex, $3)}
+    } else {
+      $$ = &ConvertType{Type: collationNamePart(yylex, $1) + "." + collationNamePart(yylex, $3)}
+    }
+  }
+| sql_id '.' sql_id '(' INTEGRAL ')'
+  {
+    if IsPgCatalog($1) {
+      $$ = castTypeWithLength(castTypeName(yylex, $3), NewIntVal($5))
+    } else {
+      $$ = &ConvertType{Type: collationNamePart(yylex, $1) + "." + collationNamePart(yylex, $3), Length: NewIntVal($5)}
+    }
+  }
+| sql_id '.' keyword_convert_type
+  {
+    t, err := qualifiedKeywordType(yylex, $1, $3)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = t
+  }
+
+keyword_convert_type:
   BINARY
   {
     $$ = &ConvertType{Type: $1}
@@ -6688,6 +8153,14 @@ simple_convert_type:
 | CHARACTER VARYING
   {
     $$ = &ConvertType{Type: $1+" "+$2}
+  }
+| BIT VARYING
+  {
+    $$ = &ConvertType{Type: $1+" "+$2}
+  }
+| BIT VARYING '(' INTEGRAL ')'
+  {
+    $$ = &ConvertType{Type: $1+" "+$2, Length: NewIntVal($4)}
   }
 | DATE
   {
@@ -6700,6 +8173,10 @@ simple_convert_type:
 | int_type_keyword
   {
     $$ = &ConvertType{Type: $1}
+    // The keyword bit means bit(1)
+    if strings.EqualFold($1, "bit") {
+      $$ = withImplicitLength($$)
+    }
   }
 | bool_type
   {
@@ -6733,6 +8210,11 @@ simple_convert_type:
   {
     $$ = &ConvertType{Type: $1, Length: NewIntVal($3), Scale: NewIntVal($5)}
   }
+| VARCHAR
+  {
+    // Named as PostgreSQL stores it, so that it is compared like "character varying"
+    $$ = &ConvertType{Type: "character varying"}
+  }
 | VARCHAR '(' INTEGRAL ')'
   {
     $$ = &ConvertType{Type: $1, Length: NewIntVal($3)}
@@ -6744,6 +8226,18 @@ simple_convert_type:
 | CHAR '(' INTEGRAL ')'
   {
     $$ = &ConvertType{Type: $1, Length: NewIntVal($3)}
+  }
+| BPCHAR
+  {
+    $$ = &ConvertType{Type: "bpchar"}
+  }
+| BPCHAR '(' INTEGRAL ')'
+  {
+    $$ = &ConvertType{Type: "character", Length: NewIntVal($3)}
+  }
+| CHAR
+  {
+    $$ = withImplicitLength(&ConvertType{Type: $1})
   }
 | CHARACTER '(' INTEGRAL ')'
   {
@@ -6761,17 +8255,25 @@ simple_convert_type:
   {
     $$ = &ConvertType{Type: $1, Length: NewIntVal($3)}
   }
-| TIMESTAMP '(' INTEGRAL ')'
+| TIMESTAMP '(' INTEGRAL ')' time_zone_opt
   {
-    $$ = &ConvertType{Type: $1, Length: NewIntVal($3)}
+    ct := &ConvertType{Type: $1, Length: NewIntVal($3)}
+    if bool($5) {
+      ct.TimeZone = " with time zone"
+    }
+    $$ = ct
   }
 | TIMESTAMP %prec LOWER_THAN_WITH
   {
     $$ = &ConvertType{Type: $1}
   }
-| TIME '(' INTEGRAL ')'
+| TIME '(' INTEGRAL ')' time_zone_opt
   {
-    $$ = &ConvertType{Type: $1, Length: NewIntVal($3)}
+    ct := &ConvertType{Type: $1, Length: NewIntVal($3)}
+    if bool($5) {
+      ct.TimeZone = " with time zone"
+    }
+    $$ = ct
   }
 | TIME %prec LOWER_THAN_WITH
   {
@@ -6784,6 +8286,15 @@ simple_convert_type:
 | REAL
   {
     $$ = &ConvertType{Type: $1}
+  }
+| FLOAT_TYPE
+  {
+    // Named as PostgreSQL stores it, so that it is compared like "double precision"
+    $$ = &ConvertType{Type: "double precision"}
+  }
+| FLOAT_TYPE '(' INTEGRAL ')'
+  {
+    $$ = &ConvertType{Type: postgresFloatTypeName($3)}
   }
 | VECTOR '(' INTEGRAL ')'
   {
@@ -6810,7 +8321,7 @@ separator_opt:
   }
 | SEPARATOR STRING
   {
-    $$ = " separator '"+$2+"'"
+    $$ = " separator " + QuoteString($2, backslashEscapes(yylex))
   }
 
 when_expression_list:
@@ -6856,6 +8367,14 @@ column_name:
   {
     $$ = &ColName{Name: NewIdent("VALUE", false)}
   }
+| PG_COMMENT
+  {
+    $$ = &ColName{Name: NewIdent($1, false)}
+  }
+| PG_KEY
+  {
+    $$ = &ColName{Name: NewIdent($1, false)}
+  }
 | table_id '.' reserved_sql_id
   {
     $$ = &ColName{Qualifier: TableName{Name: $1}, Name: $3}
@@ -6874,19 +8393,23 @@ new_qualifier_column_name:
 value:
   STRING character_cast_opt
   {
-    // Don't create CastExpr in value context - only in default_value_expression
-    // This avoids affecting comparisons in non-default contexts
-    $$ = NewStrVal($1)
+    // Keep numeric/money/interval casts so normalize can fold them to match PG's
+    // read-back ('1'::numeric); drop the rest as before.
+    if $2 == nil {
+      $$ = newStrVal(yylex, $1)
+    } else {
+      $$ = NewStringCast(newStrVal(yylex, $1), $2)
+    }
   }
 | UNICODE_STRING
   {
-    $$ = NewUnicodeStrVal($1)
+    $$ = newUnicodeStrVal(yylex, $1)
   }
 // For MySQL
 | sql_id STRING
   {
     // Ignoring _charset_name as a workaround
-    $$ = NewStrVal($2)
+    $$ = newStrVal(yylex, $2)
   }
 | HEX
   {
@@ -7052,7 +8575,7 @@ lock_opt:
   }
 | FOR ID ID '(' STRING ')' ',' TYPE
   {
-    $$ = " for xml path(" + String(NewStrVal($5)) + "), type"
+    $$ = " for xml path(" + String(newStrVal(yylex, $5)) + "), type"
   }
 | FOR JSON ID
   {
@@ -7252,11 +8775,11 @@ charset_or_character_set:
 charset_value:
   sql_id
   {
-    $$ = NewStrVal($1.Name)
+    $$ = newStrVal(yylex, $1.Name)
   }
 | STRING
   {
-    $$ = NewStrVal($1)
+    $$ = newStrVal(yylex, $1)
   }
 | DEFAULT
   {
@@ -7291,6 +8814,14 @@ reserved_sql_id:
     $$ = NewIdent($1, false)
   }
 | VALUE
+  {
+    $$ = NewIdent($1, false)
+  }
+| PG_COMMENT
+  {
+    $$ = NewIdent($1, false)
+  }
+| PG_KEY
   {
     $$ = NewIdent($1, false)
   }
@@ -7342,6 +8873,12 @@ table_id:
   {
     $$ = NewIdent($1, false)
   }
+/* SEQUENCE is a real token (GRANT ... ON SEQUENCE) but PostgreSQL treats it as
+   an unreserved keyword, so keep it usable as an identifier. */
+| SEQUENCE
+  {
+    $$ = NewIdent($1, false)
+  }
 
 reserved_table_id:
   table_id
@@ -7366,7 +8903,7 @@ extension_name:
 deferrable_opt:
   /* empty */
   {
-    $$ = BoolVal(false)
+    $$ = nil
   }
 | deferrable_clause
   {
@@ -7376,7 +8913,7 @@ deferrable_opt:
 initially_deferred_opt:
   /* empty */
   {
-    $$ = BoolVal(false)
+    $$ = nil
   }
 | initially_clause
   {
@@ -7406,58 +8943,13 @@ array_element_list:
   {
     $$ = nil
   }
-| array_element
+| value_expression
   {
     $$ = Exprs{$1}
   }
-| array_element_list ',' array_element
+| array_element_list ',' value_expression
   {
     $$ = append($$, $3)
-  }
-
-/* For PostgreSQL */
-array_element:
-  STRING character_cast_opt
-  {
-    // Don't create CastExpr in array_element context - only in default_value_expression
-    // This avoids affecting array comparisons
-    $$ = NewStrVal($1)
-  }
-| INTEGRAL
-  {
-    $$ = NewIntVal($1)
-  }
-| FLOAT
-  {
-    $$ = NewFloatVal($1)
-  }
-| current_timestamp
-  {
-    $$ = $1
-  }
-| current_timestamp TYPECAST simple_convert_type array_opt
-  {
-    t := $3
-    if $4 {
-      t = &ConvertType{Type: t.Type + "[]", Length: t.Length, Scale: t.Scale}
-    }
-    $$ = &CastExpr{Expr: $1, Type: t}
-  }
-| tuple_expression
-  {
-    $$ = $1
-  }
-| tuple_expression TYPECAST simple_convert_type array_opt
-  {
-    t := $3
-    if $4 {
-      t = &ConvertType{Type: t.Type + "[]", Length: t.Length, Scale: t.Scale}
-    }
-    $$ = &CastExpr{Expr: $1, Type: t}
-  }
-| variadic_opt array_constructor
-  {
-    $$ = $2
   }
 
 bool_option_name_list:
@@ -7565,7 +9057,6 @@ reserved_keyword:
 | IGNORE
 | IN
 | INCLUDE
-| INDEX
 | INNER
 | INSERT
 | INTERVAL
@@ -7574,6 +9065,7 @@ reserved_keyword:
 | JOIN
 | KEY
 | LAST
+| LATERAL
 | LEFT
 | LIKE
 | LIMIT
@@ -7656,6 +9148,8 @@ non_reserved_keyword:
 | DEFINER
 | DISTANCE
 | DOMAIN
+| EXTENSION
+| OWNER
 | GEOMETRY
 | GEOMETRYCOLLECTION
 | INVOKER
@@ -7668,14 +9162,18 @@ non_reserved_keyword:
 | POINT
 | POLICY
 | POLYGON
+| PRAGMA
 | RESTRICTED
 | ROWS
 | SAFE
 | SQL
+| STRICT
 | TYPE
+| STATEMENT
 | STATUS
 | UNSAFE
 | VARIABLES
+| WITHOUT
 | ZONE
 | LEVEL
 | PRIVILEGES
@@ -7693,6 +9191,51 @@ non_reserved_keyword:
 | PARTITIONS
 | PARTITION %prec LOWER_THAN_BY
 | ENGINE
+| MODE
+| DO
+| EVENT
+| EVERY
+| SCHEDULE
+| COMPLETION
+| PRESERVE
+| ENABLE
+| DISABLE
+| REPLICA
+| SLAVE
+| STARTS
+| ENDS
+| TRIGGER
+| INDEX
+| NEWID
+| NEWSEQUENTIALID
+| GETUTCDATE
+| SYSUTCDATETIME
+| TRY_CAST
+| OPENJSON
+| STRING_SPLIT
+| APPLY
+| COLUMNSTORE
+| PAD_INDEX
+| IGNORE_DUP_KEY
+| STATISTICS_NORECOMPUTE
+| STATISTICS_INCREMENTAL
+| ALLOW_ROW_LOCKS
+| ALLOW_PAGE_LOCKS
+| LANGUAGE
+| UUID
+
+// key_kw matches both KEY (default) and PG_KEY (PostgreSQL mode), so contexts
+// like PRIMARY KEY / FOREIGN KEY / VECTOR KEY work in both dialects while
+// PostgreSQL is free to lex bare `key` as a column name.
+key_kw:
+  KEY
+  {
+    $$ = $1
+  }
+| PG_KEY
+  {
+    $$ = $1
+  }
 
 // col_name_keyword: keywords that can be used as column names in index definitions.
 // PostgreSQL allows these as unquoted identifiers in certain contexts.
@@ -7700,6 +9243,8 @@ non_reserved_keyword:
 col_name_keyword:
   DATE
 | KEY
+| PG_KEY
+| PG_COMMENT
 | TIME
 | TIMESTAMP
 | VALUE
@@ -7752,7 +9297,6 @@ type_func_name_keyword:
 | TINYINT
 | TSRANGE
 | TSTZRANGE
-| UUID
 | VARBINARY
 | VARCHAR
 | VARYING

@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/sqldef/sqldef/v3"
 	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/database/postgres"
 	"github.com/sqldef/sqldef/v3/schema"
@@ -389,10 +391,10 @@ func TestPsqldefCreateView(t *testing.T) {
 			assertApplyOutput(t, createUsers+createPosts+createView, nothingModified)
 
 			createView = fmt.Sprintf("CREATE VIEW %s.view_user_posts AS SELECT p.id from (%s p INNER JOIN %s u ON ((p.user_id = u.id))) WHERE (p.is_deleted = FALSE);\n", tc.Schema, posts, users)
-			assertApplyOutput(t, createUsers+createPosts+createView, wrapWithTransaction(fmt.Sprintf(`CREATE OR REPLACE VIEW "%s"."view_user_posts" AS select p.id from (%s as p join %s as u on ((p.user_id = u.id))) where (p.is_deleted = false);`+"\n", tc.Schema, posts, users)))
+			assertApplyOutput(t, createUsers+createPosts+createView, wrapWithTransaction(fmt.Sprintf(`CREATE OR REPLACE VIEW "%s"."view_user_posts" AS SELECT p.id from (%s p INNER JOIN %s u ON ((p.user_id = u.id))) WHERE (p.is_deleted = FALSE);`+"\n", tc.Schema, posts, users)))
 			assertApplyOutput(t, createUsers+createPosts+createView, nothingModified)
 
-			assertApplyOutput(t, createUsers+createPosts, wrapWithTransaction(fmt.Sprintf(`-- Skipped: DROP VIEW "%s"."view_user_posts";`, tc.Schema)+"\n"))
+			assertApplyOutput(t, createUsers+createPosts, applyPrefix+fmt.Sprintf(`-- Skipped: DROP VIEW "%s"."view_user_posts";`, tc.Schema)+"\n")
 			assertApplyOutputWithEnableDrop(t, createUsers+createPosts, wrapWithTransaction(fmt.Sprintf(`DROP VIEW "%s"."view_user_posts";`, tc.Schema)+"\n"))
 			assertApplyOutput(t, createUsers+createPosts, nothingModified)
 		})
@@ -561,7 +563,7 @@ func TestPsqldefFunctionAsDefault(t *testing.T) {
 		assertApplyOutput(t, createTable, wrapWithTransaction(expectedOutput))
 		// The unmanaged helper function remains outside the desired schema, so the
 		// second apply still reports the skipped drop instead of becoming a no-op.
-		assertApplyOutput(t, createTable, wrapWithTransaction(fmt.Sprintf("-- Skipped: DROP FUNCTION %q.\"my_func\";\n", tc.Schema)))
+		assertApplyOutput(t, createTable, applyPrefix+fmt.Sprintf("-- Skipped: DROP FUNCTION %q.\"my_func\";\n", tc.Schema))
 	}
 }
 
@@ -595,6 +597,36 @@ func TestPsqldefDryRun(t *testing.T) {
 	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql")...)
 	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--file", "schema.sql")...)
 	assert.Equal(t, strings.Replace(apply, "Apply", "dry run", 1), dryRun)
+}
+
+func TestPsqldefCheck(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE users (id bigint NOT NULL PRIMARY KEY);")
+
+	// Case 1: schema in sync -> exit 0
+	tu.WriteFile("schema.sql", "CREATE TABLE users (\n    id bigint NOT NULL PRIMARY KEY\n);")
+	noChange := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--check", "--file", "schema.sql")...)
+	assert.Equal(t, nothingModified, noChange)
+
+	// Case 2: schema differs -> exit 2 with DDL printed
+	tu.WriteFile("schema.sql", "CREATE TABLE users (\n    id bigint NOT NULL PRIMARY KEY,\n    age int\n);")
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--check", "--file", "schema.sql")...)
+	exitErr, isExitErr := err.(*exec.ExitError)
+	if !isExitErr {
+		t.Fatalf("expected ExitError from --check when schema differs, got err=%v", err)
+	}
+	assert.Equal(t, sqldef.CheckExitCode, exitErr.ExitCode())
+	assert.Contains(t, out, "-- dry run --")
+	assert.Contains(t, out, "age")
+
+	// Re-running --check must still report a diff (DB untouched).
+	out2, err2 := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--check", "--file", "schema.sql")...)
+	exitErr2, isExitErr2 := err2.(*exec.ExitError)
+	if !isExitErr2 {
+		t.Fatalf("expected ExitError from second --check, got err=%v", err2)
+	}
+	assert.Equal(t, sqldef.CheckExitCode, exitErr2.ExitCode())
+	assert.Equal(t, out, out2, "second --check must produce the same output (DB unchanged)")
 }
 
 func TestPsqldefDropTable(t *testing.T) {
@@ -699,12 +731,151 @@ func TestPsqldefExport(t *testing.T) {
 		    "c_char_10" character(10),
 		    "c_varchar_10" character varying(10),
 		    "c_varchar_unlimited" character varying,
-		    CONSTRAINT users_pkey PRIMARY KEY ("id")
+		    CONSTRAINT "users_pkey" PRIMARY KEY ("id")
 		);
 
 		ALTER TABLE "public"."users" ADD CONSTRAINT "users_c_char_1_key" UNIQUE (c_char_1);
 		`,
 	))
+}
+
+func TestPsqldefExportForeignKeysWithSameName(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE accounts (
+		    tenant_id integer NOT NULL,
+		    id integer NOT NULL,
+		    PRIMARY KEY (tenant_id, id),
+		    UNIQUE (id)
+		);
+		CREATE TABLE payment_accounts (
+		    id integer PRIMARY KEY
+		);
+		CREATE TABLE orders (
+		    tenant_id integer,
+		    account_id integer,
+		    CONSTRAINT shared_fk
+		        FOREIGN KEY (tenant_id, account_id)
+		        REFERENCES accounts (tenant_id, id)
+		        ON UPDATE CASCADE
+		        ON DELETE RESTRICT
+		        DEFERRABLE INITIALLY DEFERRED
+		);
+		CREATE TABLE payments (
+		    account_id integer,
+		    CONSTRAINT shared_fk
+		        FOREIGN KEY (account_id)
+		        REFERENCES payment_accounts (id)
+		        ON UPDATE RESTRICT
+		        ON DELETE SET NULL
+		);`,
+	))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	ordersForeignKey := `ALTER TABLE ONLY "public"."orders" ADD CONSTRAINT "shared_fk" FOREIGN KEY ("tenant_id", "account_id") REFERENCES "public"."accounts" ("tenant_id", "id") ON UPDATE CASCADE ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;`
+	paymentsForeignKey := `ALTER TABLE ONLY "public"."payments" ADD CONSTRAINT "shared_fk" FOREIGN KEY ("account_id") REFERENCES "public"."payment_accounts" ("id") ON UPDATE RESTRICT ON DELETE SET NULL;`
+
+	assert.Contains(t, output, ordersForeignKey)
+	assert.Contains(t, output, paymentsForeignKey)
+	assert.Equal(t, 2, strings.Count(output, `ADD CONSTRAINT "shared_fk"`))
+	assert.Less(t, strings.Index(output, ordersForeignKey), strings.Index(output, paymentsForeignKey))
+}
+
+func TestPsqldefExportManageExtensions(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `CREATE EXTENSION pg_trgm; CREATE EXTENSION btree_gin;`)
+
+	actual := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", "manage: {extension: [{target: pg_trgm}]}")...)
+	assert.Equal(t, tu.StripHeredoc(`
+		CREATE EXTENSION "pg_trgm";
+		`,
+	), actual)
+}
+
+func TestPsqldefExportManageOwner(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_owner_listed;
+		DROP ROLE IF EXISTS test_owner_unlisted;
+		CREATE ROLE test_owner_listed;
+		CREATE ROLE test_owner_unlisted;
+		CREATE TABLE users (id bigint);
+		CREATE TABLE posts (id bigint);
+		ALTER TABLE users OWNER TO test_owner_listed;
+		ALTER TABLE posts OWNER TO test_owner_unlisted;
+	`)
+	t.Cleanup(func() {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, `
+			DROP ROLE IF EXISTS test_owner_listed;
+			DROP ROLE IF EXISTS test_owner_unlisted;
+		`)
+	})
+
+	export := func(config string) string {
+		return tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+	}
+
+	t.Run("a list of roles exports the owners of the listed roles only", func(t *testing.T) {
+		exported := export("manage: {owner: [test_owner_listed]}")
+		assert.Contains(t, exported, `ALTER TABLE "public"."users" OWNER TO "test_owner_listed";`)
+		assert.NotContains(t, exported, `OWNER TO "test_owner_unlisted"`)
+	})
+
+	t.Run("false exports no owners even with privileges managed", func(t *testing.T) {
+		exported := export("manage: {owner: false, privilege: [{target: test_owner_grantee}]}")
+		assert.NotContains(t, exported, "OWNER TO")
+	})
+
+	t.Run("an omitted manage.owner follows privilege management with a warning", func(t *testing.T) {
+		exported := export("manage: {privilege: [{target: test_owner_grantee}]}")
+		assert.Contains(t, exported, `OWNER TO "test_owner_listed"`)
+		assert.Contains(t, exported, `OWNER TO "test_owner_unlisted"`)
+		assert.Contains(t, exported, "manage.owner is not set")
+	})
+
+	t.Run("an explicit manage.owner does not warn", func(t *testing.T) {
+		exported := export("manage: {owner: true, privilege: [{target: test_owner_grantee}]}")
+		assert.Contains(t, exported, `OWNER TO "test_owner_unlisted"`)
+		assert.NotContains(t, exported, "manage.owner is not set")
+	})
+}
+
+func TestPsqldefManageOwnerWithCurrentFile(t *testing.T) {
+	tu.WriteFile("current.sql", "CREATE TABLE users (id bigint);\n")
+	tu.WriteFile("schema.sql", "CREATE TABLE users (id bigint);\nALTER TABLE users OWNER TO app_owner;\n")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs("current.sql", "--config-inline", "manage: {owner: [app_owner]}", "-f", "schema.sql")...)
+	assert.Contains(t, output, "ALTER TABLE users OWNER TO app_owner;")
+}
+
+func TestPsqldefManageOwnerRejectsEmptyValue(t *testing.T) {
+	resetTestDatabase()
+
+	for _, config := range []string{"manage: {owner: []}", "manage: {owner: }", "manage: {owner: [{target: app_user}]}"} {
+		out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+		assert.Error(t, err, config)
+		assert.Contains(t, out, "manage.owner", config)
+	}
+}
+
+func TestPsqldefManageUnknownKeyFails(t *testing.T) {
+	resetTestDatabase()
+
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", "manage: {extentions: [{target: pg_trgm}]}")...)
+	assert.Error(t, err)
+	assert.Contains(t, out, "manage.extentions is not a recognized manage: key")
+}
+
+func TestPsqldefManageKnownUnimplementedKeyWarnsOnly(t *testing.T) {
+	resetTestDatabase()
+
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", "manage: {table: [{target: foo}]}")...)
+	assert.NoError(t, err)
+	assert.Contains(t, out, "manage key is not yet supported")
 }
 
 func TestPsqldefExportCompositePrimaryKey(t *testing.T) {
@@ -726,10 +897,73 @@ func TestPsqldefExportCompositePrimaryKey(t *testing.T) {
 		    "col1" character varying(40) NOT NULL,
 		    "col2" character varying(6) NOT NULL,
 		    "created_at" timestamp NOT NULL,
-		    CONSTRAINT users_pkey PRIMARY KEY ("col1", "col2")
+		    CONSTRAINT "users_pkey" PRIMARY KEY ("col1", "col2")
 		);
 		`,
 	))
+}
+
+func TestPsqldefExportMultipleChecksOnSameColumn(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE t (
+		    a integer CONSTRAINT t_a_positive CHECK (a > 0),
+		    b integer CONSTRAINT t_b_min CHECK (b >= 0),
+		    CONSTRAINT t_b_max CHECK (b <= 10)
+		);`,
+	))
+
+	assertExportOutput(t, tu.StripHeredoc(`
+		CREATE TABLE "public"."t" (
+		    "a" integer CONSTRAINT "t_a_positive" CHECK (a > 0),
+		    "b" integer,
+		    CONSTRAINT "t_b_max" CHECK (b <= 10),
+		    CONSTRAINT "t_b_min" CHECK (b >= 0)
+		);
+		`,
+	))
+}
+
+func TestPsqldefExportChecksWithoutSingleColumn(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE t (
+		    "Mixed" integer CONSTRAINT t_mixed_positive CHECK ("Mixed" > 0),
+		    b integer,
+		    CONSTRAINT t_always CHECK (true),
+		    CONSTRAINT t_mixed_lt_b CHECK ("Mixed" < b)
+		);`,
+	))
+
+	assertExportOutput(t, tu.StripHeredoc(`
+		CREATE TABLE "public"."t" (
+		    "Mixed" integer CONSTRAINT "t_mixed_positive" CHECK ("Mixed" > 0),
+		    "b" integer,
+		    CONSTRAINT "t_always" CHECK (true),
+		    CONSTRAINT "t_mixed_lt_b" CHECK ("Mixed" < b)
+		);
+		`,
+	))
+}
+
+func TestPsqldefExportMultibyteTableName(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `CREATE TABLE "注文" ("番号" bigint PRIMARY KEY);`)
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	assert.Contains(t, output, `CONSTRAINT "注文_pkey" PRIMARY KEY ("番号")`)
+}
+
+func TestPsqldefExportKeywordConstraintName(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `CREATE TABLE t2 (id int, CONSTRAINT "order" CHECK (id > 0));`)
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", "legacy_ignore_quotes: false")...)
+	assert.Contains(t, output, `CONSTRAINT "order" CHECK (id > 0)`)
 }
 
 func TestPsqldefExportConcurrency(t *testing.T) {
@@ -765,17 +999,17 @@ func TestPsqldefExportConcurrency(t *testing.T) {
 	assert.Equal(t, tu.StripHeredoc(`
 		CREATE TABLE "public"."users_1" (
 		    "id" bigint NOT NULL,
-		    CONSTRAINT users_1_pkey PRIMARY KEY ("id")
+		    CONSTRAINT "users_1_pkey" PRIMARY KEY ("id")
 		);
 
 		CREATE TABLE "public"."users_2" (
 		    "id" bigint NOT NULL,
-		    CONSTRAINT users_2_pkey PRIMARY KEY ("id")
+		    CONSTRAINT "users_2_pkey" PRIMARY KEY ("id")
 		);
 
 		CREATE TABLE "public"."users_3" (
 		    "id" bigint NOT NULL,
-		    CONSTRAINT users_3_pkey PRIMARY KEY ("id")
+		    CONSTRAINT "users_3_pkey" PRIMARY KEY ("id")
 		);
 		`,
 	), outputDefault)
@@ -784,6 +1018,82 @@ func TestPsqldefExportConcurrency(t *testing.T) {
 	assert.Equal(t, outputDefault, outputConcurrency1)
 	assert.Equal(t, outputDefault, outputConcurrency10)
 	assert.Equal(t, outputDefault, outputConcurrencyNoLimit)
+}
+
+// TestPsqldefExportViewOrder guards --export ordering of enum types, views, and
+// materialized views. Without a stable ORDER BY the objects follow the unstable
+// pg_class scan order and a committed schema.sql churns on every dump. Views/matviews
+// are additionally ordered topologically (a dependent after the object it selects from)
+// so the dump is valid to load in order (e.g. psql -f), with a name tie-break within a
+// dependency level. Objects are created out of order (reverse-alphabetical, and a
+// dependent whose name sorts before its dependency) to catch both regressions.
+func TestPsqldefExportViewOrder(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TYPE z_enum AS ENUM ('x');
+		CREATE TYPE a_enum AS ENUM ('y');
+		CREATE TABLE items (id bigint NOT NULL);
+		CREATE VIEW v_charlie AS SELECT id FROM items;
+		CREATE VIEW v_bravo AS SELECT id FROM items;
+		CREATE VIEW v_alpha AS SELECT id FROM items;
+		CREATE VIEW zz_base AS SELECT id FROM items;
+		CREATE VIEW aa_derived AS SELECT id FROM zz_base;
+		CREATE MATERIALIZED VIEW mv_charlie AS SELECT id FROM items;
+		CREATE MATERIALIZED VIEW mv_bravo AS SELECT id FROM items;
+		CREATE MATERIALIZED VIEW mv_alpha AS SELECT id FROM items;
+		CREATE MATERIALIZED VIEW zz_mbase AS SELECT id FROM items;
+		CREATE MATERIALIZED VIEW aa_mderived AS SELECT id FROM zz_mbase;
+	`))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+
+	// enum types sort by name
+	assertObjectsInOrder(t, output,
+		"CREATE TYPE public.a_enum",
+		"CREATE TYPE public.z_enum",
+	)
+	// independent views sort by name (determinism)
+	assertObjectsInOrder(t, output,
+		"CREATE VIEW public.v_alpha",
+		"CREATE VIEW public.v_bravo",
+		"CREATE VIEW public.v_charlie",
+	)
+	// a view is emitted after the view it depends on, even though its name sorts first
+	assertObjectsInOrder(t, output,
+		"CREATE VIEW public.zz_base",
+		"CREATE VIEW public.aa_derived",
+	)
+	assertObjectsInOrder(t, output,
+		"CREATE MATERIALIZED VIEW public.mv_alpha",
+		"CREATE MATERIALIZED VIEW public.mv_bravo",
+		"CREATE MATERIALIZED VIEW public.mv_charlie",
+	)
+	assertObjectsInOrder(t, output,
+		"CREATE MATERIALIZED VIEW public.zz_mbase",
+		"CREATE MATERIALIZED VIEW public.aa_mderived",
+	)
+}
+
+// assertObjectsInOrder asserts each needle is present in output and that they appear in
+// the given order. Quotes are stripped first so the assertion holds under both the
+// always-quote (legacy_ignore_quotes) and quote-aware identifier modes.
+func assertObjectsInOrder(t *testing.T, output string, needles ...string) {
+	t.Helper()
+	unquoted := strings.ReplaceAll(output, `"`, "")
+	prev := -1
+	for _, needle := range needles {
+		idx := strings.Index(unquoted, needle)
+		if idx < 0 {
+			t.Errorf("expected export to contain %q, got:\n%s", needle, output)
+			return
+		}
+		if idx < prev {
+			t.Errorf("expected %q to appear after the previous object; export is not name-sorted:\n%s", needle, output)
+			return
+		}
+		prev = idx
+	}
 }
 
 func TestPsqldefSkipView(t *testing.T) {
@@ -802,16 +1112,57 @@ func TestPsqldefSkipView(t *testing.T) {
 }
 
 func TestPsqldefSkipExtension(t *testing.T) {
-	resetTestDatabase()
+	const createExtension = "CREATE EXTENSION pgcrypto;\n"
 
-	createExtension := "CREATE EXTENSION pgcrypto;\n"
+	t.Run("live current", func(t *testing.T) {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, createExtension)
+		tu.WriteFile("schema.sql", "")
 
-	mustPgExec(testDatabaseName, createExtension)
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--skip-extension", "-f", "schema.sql")...)
+		assert.Equal(t, nothingModified, output)
+	})
 
-	tu.WriteFile("schema.sql", "")
+	t.Run("desired", func(t *testing.T) {
+		resetTestDatabase()
+		tu.WriteFile("schema.sql", createExtension)
 
-	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--skip-extension", "-f", "schema.sql")...)
-	assert.Equal(t, nothingModified, output)
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--skip-extension", "-f", "schema.sql")...)
+		assert.Equal(t, nothingModified, output)
+
+		extensions, err := pgQuery(testDatabaseName, "SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'")
+		assert.NoError(t, err)
+		assert.Empty(t, extensions)
+	})
+
+	t.Run("offline current", func(t *testing.T) {
+		tu.WriteFile("current.sql", createExtension)
+		tu.WriteFile("schema.sql", "")
+
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs("current.sql", "--skip-extension", "-f", "schema.sql")...)
+		assert.Equal(t, nothingModified, output)
+	})
+
+	t.Run("export", func(t *testing.T) {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, createExtension)
+
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--skip-extension", "--export")...)
+		assert.Equal(t, "-- No table exists --\n", output)
+	})
+
+	t.Run("takes precedence over manage.extension", func(t *testing.T) {
+		tu.WriteFile("current.sql", createExtension)
+		tu.WriteFile("schema.sql", "CREATE EXTENSION btree_gist;\n")
+
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(
+			"current.sql",
+			"--skip-extension",
+			"--config-inline", "manage: {extension: [{target: '.*', drop: true}]}",
+			"-f", "schema.sql",
+		)...)
+		assert.Equal(t, nothingModified, output)
+	})
 }
 
 func TestPsqldefSkipPartition(t *testing.T) {
@@ -998,6 +1349,246 @@ func TestPsqldefConfigIncludesSkipTables(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
+func TestPsqldefSkipTablesAlsoSkipsExportedOwner(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\nmanage:\n  owner: true\n  privilege: []\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// skip_tables takes the table out of both schemas, so its comments have to go with it. Left
+// behind, they are comments of the current schema that the desired schema can no longer declare,
+// and the obsolete-comment cleanup resets them with COMMENT ... IS NULL: those statements carry no
+// DROP, so enable_drop does not hold them back, and a comment of a table the filter excludes
+// cannot be declared back.
+func TestPsqldefSkipTablesAlsoSkipsComments(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text, CONSTRAINT users_10_name_len CHECK (length(name) > 0));
+        CREATE INDEX idx_users_10_name ON users_10 (name);
+        CREATE FUNCTION users_10_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TRIGGER trg_users_10 BEFORE UPDATE ON users_10 FOR EACH ROW EXECUTE FUNCTION users_10_touch();
+        COMMENT ON TABLE users IS 'managed';
+        COMMENT ON TABLE users_10 IS 'unmanaged table';
+        COMMENT ON COLUMN users_10.name IS 'unmanaged column';
+        COMMENT ON INDEX idx_users_10_name IS 'unmanaged index';
+        COMMENT ON CONSTRAINT users_10_name_len ON users_10 IS 'unmanaged constraint';
+        COMMENT ON TRIGGER trg_users_10 ON users_10 IS 'unmanaged trigger';
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        COMMENT ON TABLE users IS 'managed';
+        CREATE FUNCTION users_10_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// target_tables is the other half of the same filter, and drops the comments of every table it
+// leaves out.
+func TestPsqldefTargetTablesAlsoSkipsComments(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text);
+        COMMENT ON TABLE users IS 'managed';
+        COMMENT ON TABLE users_10 IS 'unmanaged table';
+        COMMENT ON COLUMN users_10.name IS 'unmanaged column';
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        COMMENT ON TABLE users IS 'managed';
+    `)
+
+	tu.WriteFile("config.yml", "target_tables: |\n  public\\.users\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// A COMMENT ON INDEX names the index, not its table, so the index has to be resolved before the
+// table filters can judge the comment. Index names are unique per schema, not per database, so the
+// resolution is keyed by schema: an index of the same name in another schema belongs to another
+// table and must keep being managed.
+func TestPsqldefSkipTablesKeepsSameNamedIndexInAnotherSchema(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE SCHEMA other;
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text);
+        CREATE INDEX idx_dup ON users_10 (name);
+        COMMENT ON INDEX idx_dup IS 'unmanaged index';
+        CREATE TABLE other.keep (id bigint PRIMARY KEY, name text);
+        CREATE INDEX idx_dup ON other.keep (name);
+        COMMENT ON INDEX other.idx_dup IS 'managed index';
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE other.keep (id bigint PRIMARY KEY, name text);
+        CREATE INDEX idx_dup ON other.keep (name);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, tu.StripHeredoc(`
+		-- Apply --
+		BEGIN;
+		COMMENT ON INDEX "other"."idx_dup" IS NULL;
+		COMMIT;
+		`,
+	), apply)
+}
+
+// The index of a primary key is declared by CREATE TABLE rather than CREATE INDEX, and a comment
+// on it belongs to the table all the same.
+func TestPsqldefSkipTablesAlsoSkipsPrimaryKeyIndexComments(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY);
+        COMMENT ON INDEX users_10_pkey IS 'unmanaged primary key index';
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config", "config.yml")...)
+	assert.NotContains(t, export, "users_10")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// skip_views leaves out a view the same way, and the comments of a view it excludes are reset
+// just as a table's are.
+func TestPsqldefSkipViewsAlsoSkipsComments(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY, name text);
+        CREATE VIEW v_users AS SELECT id, name FROM users;
+        COMMENT ON VIEW v_users IS 'unmanaged view';
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY, name text);
+    `)
+
+	tu.WriteFile("config.yml", "skip_views: |\n  public\\.v_users\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// A trigger belongs to its table, so a filter that leaves the table out has to leave the trigger
+// alone as well. enable_drop only hides this in a plan: a run that enables it drops a trigger of a
+// table the filter was told to skip.
+func TestPsqldefSkipTablesAlsoSkipsTriggers(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TRIGGER trg_users_10 BEFORE UPDATE ON users_10 FOR EACH ROW EXECUTE FUNCTION touch();
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+    `)
+
+	tu.WriteFile("config.yml", "enable_drop: true\nskip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// The two schemas have to agree about an excluded object even when one of them still carries
+// statements for it: the current schema always declares the table it exports, while a desired
+// schema that declares a trigger or a comment without the table would otherwise keep them and ask
+// for what the current schema no longer offers, recreating a trigger that is already there. This
+// passes before the change as well, since nothing was filtered then; it is here to keep the
+// filtering from telling the two schemas apart.
+func TestPsqldefSkipTablesIgnoresUndeclaredTableStatements(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TRIGGER trg_users_10 BEFORE UPDATE ON users_10 FOR EACH ROW EXECUTE FUNCTION touch();
+        COMMENT ON TABLE users_10 IS 'unmanaged table';
+    `)
+
+	// The schema leaves users_10 out but still carries its trigger and its comment.
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TRIGGER trg_users_10 BEFORE UPDATE ON users_10 FOR EACH ROW EXECUTE FUNCTION touch();
+        COMMENT ON TABLE users_10 IS 'unmanaged table';
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+// The trigger of a table the filters keep is still dropped when the desired schema stops declaring
+// it, so leaving the excluded ones alone does not stop managing the rest.
+func TestPsqldefSkipTablesStillDropsTriggersOfKeptTables(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TRIGGER trg_users BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION touch();
+        CREATE TRIGGER trg_users_10 BEFORE UPDATE ON users_10 FOR EACH ROW EXECUTE FUNCTION touch();
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+    `)
+
+	tu.WriteFile("config.yml", "enable_drop: true\nskip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, tu.StripHeredoc(`
+		-- Apply --
+		BEGIN;
+		DROP TRIGGER "trg_users" ON "public"."users";
+		COMMIT;
+		`,
+	), apply)
+}
+
 func TestPsqldefConfigIncludesSkipViews(t *testing.T) {
 	resetTestDatabase()
 
@@ -1163,12 +1754,16 @@ func TestPsqldefTransactionBoundariesWithConcurrentIndex(t *testing.T) {
 		assert.Equal(t, strings.Replace(apply, "Apply", "dry run", 1), dryRun)
 
 		// Verify the structure of the output
+		// The statements keep the order they were generated in: the concurrent index ends
+		// the transaction that precedes it, and a new one opens for what follows.
 		expectedStructure := "-- dry run --\n" + tu.StripHeredoc(`
 			BEGIN;
 			ALTER TABLE "public"."users" ADD COLUMN "age" integer;
-			CREATE INDEX idx_users_age ON users (age);
 			COMMIT;
 			CREATE INDEX CONCURRENTLY idx_users_email ON users (email);
+			BEGIN;
+			CREATE INDEX idx_users_age ON users (age);
+			COMMIT;
 		`)
 
 		assert.Equal(t, expectedStructure, dryRun)
@@ -1210,10 +1805,12 @@ func TestPsqldefTransactionBoundariesWithConcurrentIndex(t *testing.T) {
 			BEGIN;
 			ALTER TABLE "public"."users" ADD COLUMN "name" text;
 			ALTER TABLE "public"."orders" ADD COLUMN "created_at" timestamp;
-			CREATE INDEX idx_orders_status ON orders (status);
 			COMMIT;
 			CREATE INDEX CONCURRENTLY idx_users_email ON users (email);
 			CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);
+			BEGIN;
+			CREATE INDEX idx_orders_status ON orders (status);
+			COMMIT;
 		`)
 
 		assertApplyOutput(t, schema, expected)
@@ -1431,6 +2028,7 @@ func TestMain(m *testing.M) {
 	cleanupTestRoles()
 	_ = os.Remove("psqldef")
 	_ = os.Remove("schema.sql")
+	_ = os.Remove("current.sql")
 	_ = os.Remove("config.yml")
 	os.Exit(status)
 }
@@ -1698,4 +2296,297 @@ func TestPsqldefDomainWithTargetSchema(t *testing.T) {
 		assert.Contains(t, exported, `CREATE DOMAIN "test_schema_a"."email"`)
 		assert.Contains(t, exported, `CREATE DOMAIN "test_schema_b"."status"`)
 	})
+}
+
+// A grantee that holds the table owner role is reported as grantable by
+// information_schema.table_privileges (is_grantable is
+// pg_has_role(grantee, relowner, 'USAGE') OR the ACL grant option), even when
+// the ACL carries no grant option. Exporting that as WITH GRANT OPTION makes
+// the diff emit a REVOKE GRANT OPTION FOR that cannot change the ACL, so the
+// same statement is generated on every run. Reading the ACL keeps the export
+// to what was actually granted.
+func TestPsqldefPrivilegeGrantOptionWithInheritedOwner(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_acl_app;
+		DROP ROLE IF EXISTS test_acl_owner;
+		CREATE ROLE test_acl_owner;
+		CREATE ROLE test_acl_app;
+		GRANT test_acl_owner TO test_acl_app;
+		CREATE TABLE acl_items (id bigint PRIMARY KEY);
+		ALTER TABLE acl_items OWNER TO test_acl_owner;
+		GRANT SELECT ON TABLE acl_items TO test_acl_app;
+	`)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, `
+			DROP TABLE IF EXISTS acl_items;
+			DROP ROLE IF EXISTS test_acl_app;
+			DROP ROLE IF EXISTS test_acl_owner;
+		`)
+	})
+
+	managePrivilege := "manage: {owner: true, privilege: [{target: test_acl_app, drop: true}]}"
+
+	t.Run("the grant was made without WITH GRANT OPTION", func(t *testing.T) {
+		// Guards the premise: the ACL holds no grant option, while
+		// information_schema still reports one because of the inherited owner role.
+		aclGrantable, err := pgQuery(testDatabaseName, `
+			SELECT acl.is_grantable
+			FROM pg_class c, LATERAL aclexplode(c.relacl) AS acl
+			WHERE c.relname = 'acl_items'
+			AND acl.grantee = 'test_acl_app'::regrole
+			AND acl.privilege_type = 'SELECT'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, "false\n", aclGrantable)
+
+		viewGrantable, err := pgQuery(testDatabaseName, `
+			SELECT is_grantable FROM information_schema.table_privileges
+			WHERE table_name = 'acl_items'
+			AND grantee = 'test_acl_app'
+			AND privilege_type = 'SELECT'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, "YES\n", viewGrantable)
+	})
+
+	exported := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", managePrivilege)...)
+
+	t.Run("export keeps the grant free of WITH GRANT OPTION", func(t *testing.T) {
+		assert.Contains(t, exported, `GRANT SELECT ON TABLE "public"."acl_items" TO "test_acl_app";`)
+		assert.NotContains(t, exported, "WITH GRANT OPTION")
+	})
+
+	t.Run("a grant declared without the option converges", func(t *testing.T) {
+		// This is the state the user declared: SELECT, no grant option. Reading
+		// is_grantable from information_schema turns it into a REVOKE GRANT
+		// OPTION FOR that the ACL cannot satisfy, so the same statement comes
+		// back on every run.
+		tu.WriteFile("schema.sql", tu.StripHeredoc(`
+			CREATE TABLE "public"."acl_items" (
+			    "id" bigint NOT NULL,
+			    CONSTRAINT acl_items_pkey PRIMARY KEY ("id")
+			);
+			ALTER TABLE "public"."acl_items" OWNER TO "test_acl_owner";
+			GRANT SELECT ON TABLE "public"."acl_items" TO "test_acl_app";
+			`))
+		dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managePrivilege, "--file", "schema.sql", "--dry-run")...)
+		assert.Equal(t, nothingModified, dryRun)
+
+		// And it stays converged after an apply.
+		tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managePrivilege, "--file", "schema.sql")...)
+		again := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managePrivilege, "--file", "schema.sql", "--dry-run")...)
+		assert.Equal(t, nothingModified, again)
+	})
+}
+
+// The ACL keeps one entry per grantor, so a grantee that received the same
+// privilege from the owner and from another role holding the grant option has
+// two entries for it. The export collapses them into one grant, which carries
+// WITH GRANT OPTION when any grantor gave it.
+func TestPsqldefPrivilegeFromMultipleGrantors(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_multi_grantee;
+		DROP ROLE IF EXISTS test_multi_grantor;
+		CREATE ROLE test_multi_grantor;
+		CREATE ROLE test_multi_grantee;
+		CREATE TABLE multi_items (id bigint PRIMARY KEY, name text);
+		CREATE SEQUENCE multi_seq;
+		GRANT SELECT, INSERT, UPDATE (name) ON TABLE multi_items TO test_multi_grantor WITH GRANT OPTION;
+		GRANT USAGE ON SEQUENCE multi_seq TO test_multi_grantor WITH GRANT OPTION;
+		GRANT SELECT, INSERT, UPDATE (name) ON TABLE multi_items TO test_multi_grantee;
+		GRANT USAGE ON SEQUENCE multi_seq TO test_multi_grantee;
+		SET ROLE test_multi_grantor;
+		GRANT SELECT, UPDATE (name) ON TABLE multi_items TO test_multi_grantee WITH GRANT OPTION;
+		GRANT INSERT ON TABLE multi_items TO test_multi_grantee;
+		GRANT USAGE ON SEQUENCE multi_seq TO test_multi_grantee WITH GRANT OPTION;
+		RESET ROLE;
+	`)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, `
+			DROP TABLE IF EXISTS multi_items;
+			DROP SEQUENCE IF EXISTS multi_seq;
+			DROP ROLE IF EXISTS test_multi_grantee;
+			DROP ROLE IF EXISTS test_multi_grantor;
+		`)
+	})
+
+	managePrivilege := "manage: {owner: true, privilege: [{target: test_multi_grantee, drop: true}]}"
+	exported := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", managePrivilege)...)
+
+	t.Run("export collapses the grants from both grantors", func(t *testing.T) {
+		assert.Contains(t, exported, `GRANT SELECT ON TABLE "public"."multi_items" TO "test_multi_grantee" WITH GRANT OPTION;`)
+		assert.Contains(t, exported, `GRANT UPDATE ("name") ON TABLE "public"."multi_items" TO "test_multi_grantee" WITH GRANT OPTION;`)
+		assert.Contains(t, exported, `GRANT INSERT ON TABLE "public"."multi_items" TO "test_multi_grantee";`)
+		assert.Contains(t, exported, `GRANT USAGE ON SEQUENCE public.multi_seq TO "test_multi_grantee" WITH GRANT OPTION;`)
+		assert.NotContains(t, exported, `GRANT SELECT ON TABLE "public"."multi_items" TO "test_multi_grantee";`)
+		assert.NotContains(t, exported, `GRANT USAGE ON SEQUENCE public.multi_seq TO "test_multi_grantee";`)
+	})
+
+	t.Run("the exported schema converges", func(t *testing.T) {
+		tu.WriteFile("schema.sql", exported)
+		dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managePrivilege, "--file", "schema.sql", "--dry-run")...)
+		assert.Equal(t, nothingModified, dryRun)
+	})
+}
+
+// Grants that carry the same privileges on the same object are consolidated into
+// one entry, and --export prints that entry's statement. The statement used to
+// keep only the grantee it was parsed from, so every other grantee of the group
+// disappeared from the exported schema -- and re-applying that export revoked
+// their privileges.
+func TestPsqldefExportKeepsEveryGrantee(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_grantee_a;
+		DROP ROLE IF EXISTS test_grantee_b;
+		DROP ROLE IF EXISTS test_grantee_unmanaged;
+		CREATE ROLE test_grantee_a;
+		CREATE ROLE test_grantee_b;
+		CREATE ROLE test_grantee_unmanaged;
+		CREATE TABLE grantee_items (id bigint PRIMARY KEY, name varchar(100));
+		GRANT SELECT, INSERT ON TABLE grantee_items TO test_grantee_a, test_grantee_b;
+		GRANT SELECT ON TABLE grantee_items TO test_grantee_unmanaged;
+		GRANT SELECT (id, name) ON TABLE grantee_items TO test_grantee_a, test_grantee_b;
+	`)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, `
+			DROP TABLE IF EXISTS grantee_items;
+			DROP ROLE IF EXISTS test_grantee_a;
+			DROP ROLE IF EXISTS test_grantee_b;
+			DROP ROLE IF EXISTS test_grantee_unmanaged;
+		`)
+	})
+
+	managed := "{managed_roles: [test_grantee_a, test_grantee_b], manage: {owner: true}}"
+	exported := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", managed)...)
+
+	t.Run("both grantees of a shared grant are exported", func(t *testing.T) {
+		assert.Contains(t, exported, `GRANT INSERT, SELECT ON TABLE "public"."grantee_items" TO "test_grantee_a", "test_grantee_b";`)
+	})
+
+	t.Run("column grants keep every grantee too", func(t *testing.T) {
+		assert.Contains(t, exported, `GRANT SELECT ("id", "name") ON TABLE "public"."grantee_items" TO "test_grantee_a", "test_grantee_b";`)
+	})
+
+	t.Run("an unmanaged grantee is not exported", func(t *testing.T) {
+		assert.NotContains(t, exported, "test_grantee_unmanaged")
+	})
+
+	t.Run("the export converges", func(t *testing.T) {
+		tu.WriteFile("schema.sql", exported)
+		dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managed, "--file", "schema.sql", "--dry-run")...)
+		assert.Equal(t, nothingModified, dryRun)
+	})
+}
+
+// A quoted grantee name may contain " TO ", so the grantee list of a statement
+// cannot be found by looking for that keyword. Both orders are covered because
+// the grantee spelling is taken from the statement that is merged in, whichever
+// of the two that turns out to be.
+func TestPsqldefExportGranteeNameContainingTo(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS "a TO b";
+		DROP ROLE IF EXISTS "z TO y";
+		DROP ROLE IF EXISTS test_plain_grantee;
+		CREATE ROLE "a TO b";
+		CREATE ROLE "z TO y";
+		CREATE ROLE test_plain_grantee;
+		CREATE TABLE grantee_to_items (id bigint PRIMARY KEY);
+		GRANT SELECT ON TABLE grantee_to_items TO "a TO b", "z TO y", test_plain_grantee;
+	`)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, `
+			DROP TABLE IF EXISTS grantee_to_items;
+			DROP ROLE IF EXISTS "a TO b";
+			DROP ROLE IF EXISTS "z TO y";
+			DROP ROLE IF EXISTS test_plain_grantee;
+		`)
+	})
+
+	managed := `{managed_roles: ["a TO b", "z TO y", test_plain_grantee], manage: {owner: true}}`
+	exported := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", managed)...)
+
+	assert.Contains(t, exported, `TO "a TO b", "test_plain_grantee", "z TO y";`)
+
+	tu.WriteFile("schema.sql", exported)
+	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", managed, "--file", "schema.sql", "--dry-run")...)
+	assert.Equal(t, nothingModified, dryRun)
+}
+
+// TestPsqldefOwnerWithTargetSchema tests that object-owner export (objectOwners)
+// honors TargetSchema. Without the filter, owners of objects in schemas outside
+// TargetSchema leak into the export and the generator aborts with
+// "ALTER TABLE ... OWNER TO performed before CREATE TABLE" because there is no
+// matching CREATE in the desired DDL (regression from the OWNER management PR).
+func TestPsqldefOwnerWithTargetSchema(t *testing.T) {
+	resetTestDatabase()
+
+	// Two schemas, each with a table. Object-owner export is only active when owner
+	// or privilege management is enabled, so a table in a non-target schema
+	// must not produce an ALTER ... OWNER TO once TargetSchema is set.
+	mustPgExec(testDatabaseName, `
+		CREATE SCHEMA test_owner_a;
+		CREATE SCHEMA test_owner_b;
+		CREATE TABLE test_owner_a.widgets (id bigint PRIMARY KEY);
+		CREATE TABLE test_owner_b.gadgets (id bigint PRIMARY KEY);
+	`)
+
+	export := func(t *testing.T, targetSchema []string) string {
+		db, err := connectDatabase(dbConfig{DbName: testDatabaseName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		db.SetGeneratorConfig(database.GeneratorConfig{
+			TargetSchema:       targetSchema,
+			ManagedRoles:       []string{"postgres"}, // activate object-owner export
+			LegacyIgnoreQuotes: true,
+		})
+
+		exported, err := db.ExportDDLs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exported
+	}
+
+	t.Run("filter to test_owner_a only", func(t *testing.T) {
+		exported := export(t, []string{"test_owner_a"})
+		assert.Contains(t, exported, `ALTER TABLE "test_owner_a"."widgets" OWNER TO`)
+		assert.NotContains(t, exported, `ALTER TABLE "test_owner_b"."gadgets" OWNER TO`)
+	})
+
+	t.Run("filter to test_owner_b only", func(t *testing.T) {
+		exported := export(t, []string{"test_owner_b"})
+		assert.Contains(t, exported, `ALTER TABLE "test_owner_b"."gadgets" OWNER TO`)
+		assert.NotContains(t, exported, `ALTER TABLE "test_owner_a"."widgets" OWNER TO`)
+	})
+
+	t.Run("filter to both schemas", func(t *testing.T) {
+		exported := export(t, []string{"test_owner_a", "test_owner_b"})
+		assert.Contains(t, exported, `ALTER TABLE "test_owner_a"."widgets" OWNER TO`)
+		assert.Contains(t, exported, `ALTER TABLE "test_owner_b"."gadgets" OWNER TO`)
+	})
+}
+
+func TestPsqldefSkipViewWithOwners(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE users (id bigint);
+		CREATE VIEW v_users AS SELECT id FROM users;
+		CREATE MATERIALIZED VIEW mv_users AS SELECT id FROM users;
+	`)
+	tu.WriteFile("schema.sql", `CREATE TABLE users (id bigint);`)
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--skip-view", "--config-inline", "manage: {owner: true, privilege: []}")...)
+	assert.Equal(t, nothingModified, output)
 }

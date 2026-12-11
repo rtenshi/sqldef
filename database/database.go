@@ -3,13 +3,19 @@ package database
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"fmt"
 	"log"
+	"log/slog"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-yaml"
 	"github.com/sqldef/sqldef/v3/parser"
+	"github.com/sqldef/sqldef/v3/util"
 )
 
 type Config struct {
@@ -59,12 +65,96 @@ type GeneratorConfig struct {
 	EnableDrop              bool     // Whether to enable DROP/REVOKE operations
 	CreateIndexConcurrently bool     // Whether to add CONCURRENTLY to CREATE INDEX statements
 	DisableDdlTransaction   bool     // Do not use a transaction for DDL statements
+	BulkAlter               bool     // Bundle multiple ALTER TABLE actions on the same table into a single statement (MySQL only)
 	LegacyIgnoreQuotes      bool     // true = ignore quotes (legacy), false = preserve quotes
+	SkipExtension           bool
+
+	ManageExtensions *[]ManageObjectRule
+	ManagePrivileges *[]ManageObjectRule // manage.privilege rules: which grantees' privileges are managed and whether REVOKE is allowed
+	ManageFunctions  *[]ManageObjectRule // manage.function rules: which functions are managed and whether DROP is allowed
+	ManageOwner      *ManageOwnerConfig  // manage.owner: whose ownership is managed; nil when omitted
 
 	// MySQL-specific: value of lower_case_table_names server variable.
 	// 0 = case-sensitive (Linux default), 1 or 2 = case-insensitive (Windows/macOS).
 	// Default is 0 (case-sensitive) for offline mode compatibility.
 	MysqlLowerCaseTableNames int
+
+	// PostgreSQL-specific: the default operator class of every access method, keyed by
+	// "<access method>.<operator class>" in lower case, e.g. "btree.text_ops".
+	// The database omits the default operator class from the DDL it exports, so one written
+	// explicitly in the desired DDL has to compare equal to an omitted one.
+	// Nil in offline mode, where an explicit operator class is compared as-is.
+	// Every copy of the config shares one map that ExportDDLs() refills, so read it only after
+	// exporting: the schema being applied may install an extension that registers operator classes.
+	PostgresDefaultOperatorClasses map[string]bool
+}
+
+type ManageObjectRule struct {
+	Target string `yaml:"target"`
+	Drop   bool   `yaml:"drop"`
+}
+
+// ManageOwnerConfig is manage.owner: `true` sets All, a list of role names sets Roles, and
+// `false` sets neither.
+type ManageOwnerConfig struct {
+	All   bool
+	Roles []string
+}
+
+// ownerConfig resolves manage.owner. Until v4, an omitted manage.owner manages every owner
+// whenever privileges are managed, as ownership management was tied to privilege management.
+func (c GeneratorConfig) ownerConfig() ManageOwnerConfig {
+	if c.ManageOwner != nil {
+		return *c.ManageOwner
+	}
+	return ManageOwnerConfig{All: c.ManagesPrivileges()}
+}
+
+// ManagesPrivileges reports whether manage.privilege or the deprecated managed_roles is set.
+func (c GeneratorConfig) ManagesPrivileges() bool {
+	return c.ManagePrivileges != nil || len(c.ManagedRoles) > 0
+}
+
+// ManagesOwners reports whether the ownership of any role is managed.
+func (c GeneratorConfig) ManagesOwners() bool {
+	owner := c.ownerConfig()
+	return owner.All || len(owner.Roles) > 0
+}
+
+// IsManagedOwner reports whether the ownership held by, or given to, role is managed.
+func (c GeneratorConfig) IsManagedOwner(role string) bool {
+	owner := c.ownerConfig()
+	return owner.All || slices.Contains(owner.Roles, role)
+}
+
+// ManagesOwnersImplicitly reports whether owners are managed only because privileges are,
+// which changes in v4.
+func (c GeneratorConfig) ManagesOwnersImplicitly() bool {
+	return c.ManageOwner == nil && c.ManagesOwners()
+}
+
+// ParseManageOwner converts a decoded manage.owner value: true, false, or a non-empty list of
+// role names, which match exactly as written, like managed_roles. An empty value is rejected
+// because an empty section means "everything" for the other manage: keys.
+func ParseManageOwner(value any) (*ManageOwnerConfig, error) {
+	switch v := value.(type) {
+	case bool:
+		return &ManageOwnerConfig{All: v}, nil
+	case []any:
+		if len(v) == 0 {
+			break
+		}
+		roles := make([]string, 0, len(v))
+		for _, role := range v {
+			name, ok := role.(string)
+			if !ok || name == "" {
+				return nil, fmt.Errorf("manage.owner: invalid role name %v", role)
+			}
+			roles = append(roles, name)
+		}
+		return &ManageOwnerConfig{Roles: roles}, nil
+	}
+	return nil, fmt.Errorf("manage.owner must be true, false, or a non-empty list of role names")
 }
 
 type TransactionQueries struct {
@@ -180,6 +270,11 @@ type Database interface {
 	GetGeneratorConfig() GeneratorConfig
 	GetTransactionQueries() TransactionQueries
 	GetConfig() Config
+
+	// SessionSetupQueries returns the statements to run on the connection that applies the
+	// DDLs, before the first of them. They configure the session, so they must not be run on
+	// a connection the pool may hand to someone else.
+	SessionSetupQueries() []string
 }
 
 func isDryRun(d Database) bool {
@@ -187,8 +282,22 @@ func isDryRun(d Database) bool {
 	return isDryRun
 }
 
-func isSingleLineComment(s string) bool {
-	return strings.HasPrefix(s, "-- ") && !strings.Contains(strings.TrimSpace(s), "\n")
+// isCommentedOut reports whether a DDL consists only of "--" comment lines
+// (e.g. a statement commented out as "-- Skipped: ..."), and therefore must
+// not be executed. A multi-line statement counts only if every non-empty line
+// is a comment, so partially commented text is still executed (and fails)
+// rather than being silently ignored.
+func isCommentedOut(s string) bool {
+	if !strings.HasPrefix(s, "-- ") {
+		return false
+	}
+	for line := range strings.SplitSeq(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+			return false
+		}
+	}
+	return true
 }
 
 func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, logger Logger) error {
@@ -198,89 +307,130 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		logger.Println("-- Apply --")
 	}
 
-	ddlsInTx := []string{}
-	ddlsNotInTx := []string{}
-
-	if d.GetConfig().DisableDdlTransaction {
-		ddlsNotInTx = ddls
-	} else {
-		for _, ddl := range ddls {
-			if TransactionSupported(ddl) {
-				ddlsInTx = append(ddlsInTx, ddl)
-			} else {
-				ddlsNotInTx = append(ddlsNotInTx, ddl)
-			}
-		}
+	// Every statement runs on one connection: a session setting made by SessionSetupQueries or
+	// by beforeApply has to still be in effect when a later statement runs, and the pool would
+	// otherwise hand out a connection that never saw it.
+	conn, err := d.DB().Conn(context.Background())
+	if err != nil {
+		return err
 	}
+	defer conn.Close()
 
-	txQueries := d.GetTransactionQueries()
+	runner := ddlRunner{conn: conn, txQueries: d.GetTransactionQueries(), ddlSuffix: ddlSuffix, logger: logger}
 
-	var transaction *sql.Tx
-	var err error
-
-	if len(ddlsInTx) > 0 || len(beforeApply) > 0 {
-		transaction, err = d.DB().Begin()
-		if err != nil {
+	for _, query := range d.SessionSetupQueries() {
+		if _, err := conn.ExecContext(context.Background(), query); err != nil {
 			return err
 		}
-
-		logger.Printf("%s;\n", txQueries.Begin)
 	}
 
 	if len(beforeApply) > 0 {
-		// beforeApply is executed in transaction
+		if err := runner.begin(); err != nil {
+			return err
+		}
 		logger.Println(beforeApply)
-		if _, err := transaction.Exec(beforeApply); err != nil {
-			_ = transaction.Rollback()
-			logger.Printf("%s;\n", txQueries.Rollback)
+		if _, err := runner.transaction.Exec(beforeApply); err != nil {
+			runner.rollback()
 			return err
 		}
 	}
 
-	// DDLs in transaction
-	for _, ddl := range ddlsInTx {
-		logger.Printf("%s;\n", ddl)
-
-		if isSingleLineComment(ddl) {
-			// Skip commented DDLs (e.g., "-- Skipped: ...")
+	// A statement is executed in the order it was generated: a later statement may depend on
+	// an earlier one (a COMMENT ON INDEX, or a foreign key over a unique index). Statements
+	// that cannot run inside a transaction, such as CREATE INDEX CONCURRENTLY, therefore end
+	// the transaction that precedes them rather than being deferred to the end.
+	inTransaction := !d.GetConfig().DisableDdlTransaction
+	for _, ddl := range ddls {
+		// A statement the generator commented out is only printed, so it must not decide
+		// whether the transaction around it stays open.
+		if isCommentedOut(ddl) {
+			logger.Printf("%s;\n", ddl)
 			continue
 		}
 
-		logger.Print(ddlSuffix)
-		_, err = transaction.Exec(ddl)
-		if err != nil {
-			_ = transaction.Rollback()
-			logger.Printf("%s;\n", txQueries.Rollback)
-			return err
-		}
-	}
-
-	// Only commit if we started a transaction
-	if transaction != nil {
-		if err := transaction.Commit(); err != nil {
-			return err
-		}
-		logger.Printf("%s;\n", txQueries.Commit)
-	}
-
-	// DDLs not in transaction
-	for _, ddl := range ddlsNotInTx {
-		logger.Printf("%s;\n", ddl)
-		// Skip ddlSuffix and execution for commented DDLs (e.g., "-- Skipped: ...")
-		if !isSingleLineComment(ddl) {
-			logger.Print(ddlSuffix)
-			_, err = d.DB().Exec(ddl)
-			if err != nil {
+		if inTransaction && TransactionSupported(ddl) {
+			if err := runner.begin(); err != nil {
 				return err
 			}
+		} else if err := runner.commit(); err != nil {
+			return err
 		}
+
+		if err := runner.exec(ddl); err != nil {
+			return err
+		}
+	}
+
+	return runner.commit()
+}
+
+// ddlRunner executes DDLs on one connection, keeping at most one open transaction.
+type ddlRunner struct {
+	conn        *sql.Conn
+	txQueries   TransactionQueries
+	ddlSuffix   string
+	logger      Logger
+	transaction *sql.Tx
+}
+
+func (r *ddlRunner) begin() error {
+	if r.transaction != nil {
+		return nil
+	}
+	transaction, err := r.conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	r.transaction = transaction
+	r.logger.Printf("%s;\n", r.txQueries.Begin)
+	return nil
+}
+
+func (r *ddlRunner) commit() error {
+	if r.transaction == nil {
+		return nil
+	}
+	transaction := r.transaction
+	r.transaction = nil
+	if err := transaction.Commit(); err != nil {
+		return err
+	}
+	r.logger.Printf("%s;\n", r.txQueries.Commit)
+	return nil
+}
+
+func (r *ddlRunner) rollback() {
+	if r.transaction == nil {
+		return
+	}
+	_ = r.transaction.Rollback()
+	r.transaction = nil
+	r.logger.Printf("%s;\n", r.txQueries.Rollback)
+}
+
+func (r *ddlRunner) exec(ddl string) error {
+	r.logger.Printf("%s;\n", ddl)
+	r.logger.Print(r.ddlSuffix)
+	var err error
+	if r.transaction != nil {
+		_, err = r.transaction.Exec(ddl)
+	} else {
+		_, err = r.conn.ExecContext(context.Background(), ddl)
+	}
+	if err != nil {
+		r.rollback()
+		return err
 	}
 	return nil
 }
 
+// nonTransactionalDDL matches the statements PostgreSQL and Aurora DSQL refuse to run inside a
+// transaction. The keyword is matched where the syntax puts it: looking for it anywhere in the
+// statement would also find it in an identifier, a string literal or a comment.
+var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)\b`)
+
 func TransactionSupported(ddl string) bool {
-	ddlLower := strings.ToLower(ddl)
-	return !strings.Contains(ddlLower, "concurrently") && !strings.Contains(ddlLower, "async")
+	return !nonTransactionalDDL.MatchString(ddl)
 }
 
 func MergeGeneratorConfigs(configs []GeneratorConfig) GeneratorConfig {
@@ -339,6 +489,18 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 	if override.ManagedRoles != nil {
 		result.ManagedRoles = override.ManagedRoles
 	}
+	if override.ManageExtensions != nil {
+		result.ManageExtensions = override.ManageExtensions
+	}
+	if override.ManageFunctions != nil {
+		result.ManageFunctions = override.ManageFunctions
+	}
+	if override.ManagePrivileges != nil {
+		result.ManagePrivileges = override.ManagePrivileges
+	}
+	if override.ManageOwner != nil {
+		result.ManageOwner = override.ManageOwner
+	}
 	if override.EnableDrop {
 		result.EnableDrop = override.EnableDrop
 	}
@@ -348,6 +510,9 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 	if override.DisableDdlTransaction {
 		result.DisableDdlTransaction = override.DisableDdlTransaction
 	}
+	if override.BulkAlter {
+		result.BulkAlter = override.BulkAlter
+	}
 	// LegacyIgnoreQuotes: override always takes precedence (set by first config with database-specific default)
 	result.LegacyIgnoreQuotes = override.LegacyIgnoreQuotes
 
@@ -356,24 +521,41 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 
 func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) GeneratorConfig {
 	var config struct {
-		TargetTables            string   `yaml:"target_tables"`
-		SkipTables              string   `yaml:"skip_tables"`
-		SkipViews               string   `yaml:"skip_views"`
-		TargetSchema            string   `yaml:"target_schema"`
-		Algorithm               string   `yaml:"algorithm"`
-		Lock                    string   `yaml:"lock"`
-		DumpConcurrency         int      `yaml:"dump_concurrency"`
-		ManagedRoles            []string `yaml:"managed_roles"`
-		EnableDrop              bool     `yaml:"enable_drop"`
-		CreateIndexConcurrently bool     `yaml:"create_index_concurrently"`
-		DisableDdlTransaction   bool     `yaml:"disable_ddl_transaction"`
-		LegacyIgnoreQuotes      *bool    `yaml:"legacy_ignore_quotes"`
+		TargetTables            string                     `yaml:"target_tables"`
+		SkipTables              string                     `yaml:"skip_tables"`
+		SkipViews               string                     `yaml:"skip_views"`
+		TargetSchema            string                     `yaml:"target_schema"`
+		Algorithm               string                     `yaml:"algorithm"`
+		Lock                    string                     `yaml:"lock"`
+		DumpConcurrency         int                        `yaml:"dump_concurrency"`
+		ManagedRoles            []string                   `yaml:"managed_roles"`
+		EnableDrop              bool                       `yaml:"enable_drop"`
+		CreateIndexConcurrently bool                       `yaml:"create_index_concurrently"`
+		DisableDdlTransaction   bool                       `yaml:"disable_ddl_transaction"`
+		BulkAlter               bool                       `yaml:"bulk_alter"`
+		LegacyIgnoreQuotes      *bool                      `yaml:"legacy_ignore_quotes"`
+		Manage                  map[string]yaml.RawMessage `yaml:"manage"`
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(buf), yaml.DisallowUnknownField())
 	err := dec.Decode(&config)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	manageExtensions := parseManageRules(config.Manage, "extension")
+	manageFunctions := parseManageRules(config.Manage, "function")
+	managePrivileges := parseManageRules(config.Manage, "privilege")
+
+	var manageOwner *ManageOwnerConfig
+	if raw, ok := config.Manage["owner"]; ok {
+		var value any
+		if err := yaml.Unmarshal(raw, &value); err != nil {
+			log.Fatal(err)
+		}
+		if manageOwner, err = ParseManageOwner(value); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	var targetTables []string
@@ -424,6 +606,93 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 		EnableDrop:              config.EnableDrop,
 		CreateIndexConcurrently: config.CreateIndexConcurrently,
 		DisableDdlTransaction:   config.DisableDdlTransaction,
+		BulkAlter:               config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,
+		ManageExtensions:        manageExtensions,
+		ManageFunctions:         manageFunctions,
+		ManagePrivileges:        managePrivileges,
+		ManageOwner:             manageOwner,
 	}
+}
+
+// manageKnownKeys are the object-type keys defined by the manage: RFC (object-management.md).
+// Keys missing from manageImplementedKeys are recognized but not implemented yet and get a
+// warning. Any other key is a typo, not a forward-compatibility case, and is a hard error.
+var manageKnownKeys = map[string]bool{
+	"schema": true, "table": true, "view": true, "materialized_view": true,
+	"index": true, "function": true, "procedure": true, "trigger": true,
+	"sequence": true, "type": true, "domain": true, "policy": true,
+	"extension": true, "privilege": true, "owner": true,
+}
+
+// CompileManageTarget compiles a manage: rule's target pattern into the anchored regexp
+// used to match object names, wrapped in a non-capturing group so alternation (a|b) anchors
+// correctly on both ends.
+func CompileManageTarget(target string) (*regexp.Regexp, error) {
+	return regexp.Compile("^(?:" + target + ")$")
+}
+
+// manageImplementedKeys are the manage: keys with a working implementation; the other
+// recognized keys are parsed permissively and ignored with a warning.
+var manageImplementedKeys = map[string]bool{
+	"extension": true,
+	"function":  true,
+	"owner":     true,
+	"privilege": true,
+}
+
+func parseManageRules(manage map[string]yaml.RawMessage, want string) *[]ManageObjectRule {
+	if manage == nil {
+		return nil
+	}
+
+	var result *[]ManageObjectRule
+	for key, raw := range util.CanonicalMapIter(manage) {
+		if key != want {
+			if !manageKnownKeys[key] {
+				log.Fatalf("manage.%s is not a recognized manage: key (typo?)", key)
+			}
+			if !manageImplementedKeys[key] && want == "extension" { // warn once, not per implemented key
+				slog.Warn("manage key is not yet supported and will be ignored; only manage.extension, manage.function, manage.owner and manage.privilege are currently implemented", "key", key)
+			}
+			continue
+		}
+
+		rules := []ManageObjectRule{}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			dec := yaml.NewDecoder(bytes.NewReader(raw), yaml.DisallowUnknownField())
+			if err := dec.Decode(&rules); err != nil {
+				log.Fatal(err)
+			}
+		}
+		for _, rule := range rules {
+			if rule.Target == "" {
+				continue
+			}
+			if _, err := CompileManageTarget(rule.Target); err != nil {
+				log.Fatalf("manage.%s: invalid target regexp %q: %s", want, rule.Target, err)
+			}
+		}
+		result = &rules
+	}
+	return result
+}
+
+// MatchManageObjectRule returns the first rule whose target matches name (first match
+// wins). An empty rules list matches everything with drop disabled; an empty target
+// matches everything. The second return reports whether any rule matched.
+func MatchManageObjectRule(rules []ManageObjectRule, name string) (ManageObjectRule, bool) {
+	if len(rules) == 0 {
+		return ManageObjectRule{Drop: false}, true
+	}
+	for _, rule := range rules {
+		if rule.Target == "" {
+			return rule, true
+		}
+		re, err := CompileManageTarget(rule.Target)
+		if err == nil && re.MatchString(name) {
+			return rule, true
+		}
+	}
+	return ManageObjectRule{}, false
 }

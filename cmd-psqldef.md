@@ -17,6 +17,7 @@ Application Options:
       --password-prompt       Force PostgreSQL user password prompt
   -f, --file=FILENAME         Read desired SQL from the file, rather than stdin (default: -)
       --dry-run               Don't run DDLs but just show them
+      --check                 Like --dry-run, but exit with code 2 when DDL would be applied (useful as a CI gate to detect schema drift)
       --apply                 Apply DDLs to the database (default, but will require this flag in future versions)
       --export                Just dump the current schema to stdout
       --enable-drop           Enable destructive changes such as DROP for TABLE, SCHEMA, ROLE, USER, FUNCTION, PROCEDURE, TRIGGER, VIEW, INDEX, SEQUENCE, TYPE
@@ -196,8 +197,9 @@ Some can also be used in the input schema.sql file.
 
 - Tables: CREATE TABLE, DROP TABLE, ALTER TABLE RENAME TO, COMMENT ON TABLE
 - Columns: ADD COLUMN, ALTER COLUMN, DROP COLUMN, ALTER COLUMN RENAME TO, GENERATED AS IDENTITY, COMMENT ON COLUMN
-- Constraints: PRIMARY KEY, FOREIGN KEY, CHECK, UNIQUE, EXCLUDE, ADD CONSTRAINT, DROP CONSTRAINT
-- Indexes: CREATE INDEX, CREATE UNIQUE INDEX, DROP INDEX, ALTER INDEX RENAME TO, CREATE INDEX CONCURRENTLY, WHERE
+  - COLLATE on a column is changed with ALTER COLUMN TYPE. A column whose COLLATE is omitted keeps its current collation; write `COLLATE "default"` to change it back to the default. With `legacy_ignore_quotes: true`, only a quoted collation name such as `COLLATE "C"` is changed
+- Constraints: PRIMARY KEY, FOREIGN KEY, CHECK, UNIQUE, EXCLUDE, ADD CONSTRAINT, DROP CONSTRAINT, INCLUDE, NULLS NOT DISTINCT
+- Indexes: CREATE INDEX, CREATE UNIQUE INDEX, DROP INDEX, ALTER INDEX RENAME TO, CREATE INDEX CONCURRENTLY, INCLUDE, WHERE, COLLATE, operator classes, ASC/DESC, NULLS FIRST/LAST, NULLS NOT DISTINCT
 - Views: CREATE VIEW, CREATE OR REPLACE VIEW, DROP VIEW, CREATE MATERIALIZED VIEW, DROP MATERIALIZED VIEW
 - Schemas: CREATE SCHEMA
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
@@ -238,6 +240,17 @@ Remove the line to DROP COLUMN.
 
 Remove the line to DROP INDEX.
 
+#### Unnamed indexes and constraints
+
+An index, UNIQUE constraint, PRIMARY KEY, or foreign key declared without a name is matched to
+an existing one by its definition, whatever that one is named. psqldef adds a missing one
+without a name (`CREATE INDEX ON users (name)`, `ALTER TABLE users ADD UNIQUE (name)`), so
+PostgreSQL chooses the name. Declared twice with the same definition, it stands for two indexes,
+except for two constraints in one `CREATE TABLE`, which PostgreSQL creates as one.
+
+Give an index a name if you refer to it by name, as `COMMENT ON INDEX` and
+`-- @renamed from=old_name` do.
+
 #### CREATE INDEX CONCURRENTLY
 
 To create indexes without blocking writes, use the `create_index_concurrently` configuration:
@@ -258,10 +271,16 @@ BEGIN;
 ALTER TABLE users ADD COLUMN email VARCHAR(255);
 COMMIT;
 CREATE INDEX CONCURRENTLY idx_users_email ON users (email);  # Runs outside transaction
-CREATE INDEX CONCURRENTLY idx_users_name ON users (name);    # Runs outside transaction
+BEGIN;
+COMMENT ON INDEX idx_users_email IS 'lookup by email';
+COMMIT;
 ```
 
-Note: CREATE INDEX CONCURRENTLY operations must run outside of transactions. When enabled, psqldef automatically separates these operations from the transaction block.
+Note: CREATE INDEX CONCURRENTLY operations must run outside of transactions. psqldef runs every
+statement in the order it generated them, so such a statement commits the transaction that
+precedes it and the statements after it run in a new one. A run that creates an index
+concurrently is therefore not atomic: if a later statement fails, what was committed before it
+stays applied.
 
 ### ADD FOREIGN KEY
 
@@ -293,6 +312,22 @@ Remove the line to DROP CONSTRAINT.
 
 Remove the line to DROP POLICY.
 
+The `AS`, `FOR`, and `TO` clauses are optional; omitted clauses are treated as the PostgreSQL defaults (`AS PERMISSIVE FOR ALL TO PUBLIC`).
+
+### ENABLE/FORCE ROW LEVEL SECURITY
+
+```diff
+ CREATE TABLE users (
+   id BIGINT PRIMARY KEY,
+   name VARCHAR(40)
+ );
+
++ALTER TABLE users ENABLE ROW LEVEL SECURITY;
++ALTER TABLE users FORCE ROW LEVEL SECURITY;
+```
+
+Remove the `ENABLE ROW LEVEL SECURITY` line to DISABLE ROW LEVEL SECURITY, and the `FORCE ROW LEVEL SECURITY` line to NO FORCE ROW LEVEL SECURITY.
+
 ### CREATE (OR REPLACE) VIEW
 
 ```diff
@@ -307,6 +342,22 @@ Remove the line to DROP POLICY.
 ```
 
 Remove the line to DROP VIEW.
+
+psqldef writes a view it replaces or creates again as the desired schema writes it. With the default `legacy_ignore_quotes: true`, only the name of the view is quoted. When `CREATE OR REPLACE VIEW` cannot make a change, such as removing a column, the view and the views that depend on it are dropped and created again.
+
+PostgreSQL does not change the type of a column that a view or materialized view reads. With `--enable-drop`, psqldef drops the views that select from the table and read the column, in their FROM, joins or subqueries, and the views that depend on them, before `ALTER TABLE ... ALTER COLUMN ... TYPE`, and creates them again after it. A materialized view is filled again when it is created, unless the desired schema creates it `WITH NO DATA`, which leaves it empty until `REFRESH MATERIALIZED VIEW`. Privileges on those views of roles that psqldef does not manage are not restored. Without `--enable-drop`, or when a view reads the column through a function or from a partition or inheritance child of the table, the change fails as PostgreSQL reports it.
+
+#### Functions in FROM
+
+A view can use functions in FROM, such as `unnest(...)`, with `LATERAL` and `WITH ORDINALITY`. psqldef assumes such a function returns one column named after its alias. For a function that returns a composite type, several columns, or a column with its own name, write the column alias list in full, as PostgreSQL stores it. Otherwise the view is replaced on every run:
+
+```sql
+CREATE VIEW user_attrs AS
+  SELECT u.id, j.key, e.value
+  FROM users u
+  CROSS JOIN LATERAL jsonb_each(u.attrs) AS j(key, value)
+  CROSS JOIN LATERAL jsonb_array_elements(u.items) AS e(value);
+```
 
 ## Column, Table, and Index Renaming
 
@@ -445,6 +496,40 @@ CREATE TYPE level AS ENUM (
 );
 ```
 
+### Enum Type Renaming
+
+psqldef supports renaming an enum type itself using the `-- @renamed from=old_name` or `/* @renamed from=old_name */` annotation:
+
+```sql
+CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM ('pending', 'shipped');
+```
+
+This generates:
+```sql
+ALTER TYPE order_state RENAME TO order_status;
+```
+
+The annotation can also be placed right after the parenthesis that opens the enum body:
+
+```sql
+CREATE TYPE order_status AS ENUM ( -- @renamed from=order_state
+  'pending',
+  'shipped'
+);
+```
+
+Without the annotation, psqldef cannot tell a rename from a new type, so it creates the new type, rewrites every referencing column with `ALTER COLUMN ... TYPE ... USING`, and drops the old one. Each of those rewrites takes an `ACCESS EXCLUSIVE` lock and rewrites the whole table, while `ALTER TYPE ... RENAME TO` is a single catalog update.
+
+Renaming the type can be combined with renaming and adding values in the same migration:
+
+```sql
+CREATE TYPE order_status /* @renamed from=order_state */ AS ENUM (
+  'pending',
+  'shipped' /* @renamed from=shipping */,
+  'delivered'
+);
+```
+
 Note: After the migration is complete, you can remove the `@renamed` annotation from your schema file. The annotation is only needed during the migration process.
 
 ## Configuration
@@ -487,6 +572,94 @@ $ psqldef -U postgres dbname --apply \
 | `create_index_concurrently` | boolean | When true, adds CONCURRENTLY to all CREATE INDEX statements. Default is false. |
 | `disable_ddl_transaction` | boolean | When true, all DDL statements are executed outside of transactions. Required for Aurora DSQL which does not support transactional DDL. Default is false. |
 | `legacy_ignore_quotes` | boolean | Controls identifier quoting behavior. When `true` (default), all identifiers are quoted in output. When `false`, identifiers preserve their original quoting from the source SQL. Default is `true` but will change to `false` in the next major version. See [Identifier Quoting](#identifier-quoting) for details. |
+| `manage.extension` | array | List of `{target, drop}` rules for which extensions to manage; see [Managing Extensions](#managing-extensions). |
+| `manage.function` | array | List of `{target, drop}` rules for which functions to manage; see [Managing Functions](#managing-functions). |
+| `manage.privilege` | array | List of `{target, drop}` rules for which grantees' privileges to manage; see [Managing Privileges](#managing-privileges). |
+| `manage.owner` | bool or array | `true`, `false`, or a list of role names whose ownership to manage; see [Managing Owners](#managing-owners). |
+
+### Managing Extensions
+
+By default, psqldef manages every extension in the database (equivalent to `--skip-extension` being off). Some managed PostgreSQL services (e.g. AlloyDB) auto-install extensions such as `google_columnar_engine` that should never be diffed or dropped, while `--skip-extension` would also stop managing extensions you do want tracked, like `vector` or `pg_trgm`.
+
+`--skip-extension` excludes all extensions from both the current and desired schemas. It applies consistently to live database comparisons, offline comparisons using a current SQL file, and `--export`. The flag takes precedence over `manage.extension`, so no extension is created, dropped, or exported when both are specified. To manage only selected extensions, omit `--skip-extension` and use `manage.extension`.
+
+`manage.extension` restricts management to extensions matching a rule, leaving everything else untouched:
+
+```yaml
+manage:
+  extension:
+    - target: vector
+    - target: pg_trgm
+```
+
+Rules are evaluated in order; the first match wins. `target` is a regular expression anchored with `^...$` (empty matches all). `drop` (default `false`) controls whether `DROP EXTENSION` is emitted for that extension when it's missing from the desired schema; otherwise the drop is commented out as `-- Skipped: ...`, regardless of `enable_drop`. Extensions matching no rule are excluded from both the diff and `--export` output.
+
+If `manage.extension` is omitted, all extensions are managed as before. An empty `manage.extension:` section manages all extensions but disables drop for all of them by default.
+
+`manage.extension` is part of a broader `manage:` configuration block for controlling which objects psqldef manages across all object types (tables, views, indexes, ...); see [object-management.md](object-management.md) for the full design. Besides `manage.extension`, `manage.function`, `manage.owner` and `manage.privilege`, other `manage:` keys are not implemented yet and are ignored with a warning.
+
+### Managing Functions
+
+`manage.function` restricts function management to those matching a rule, leaving everything else untouched. This is useful when some functions are maintained outside of psqldef (for example an `awsdms_intercept_ddl` event-trigger function installed by AWS DMS, or functions applied by a separate tool):
+
+```yaml
+manage:
+  function:
+    - target: 'app_.*'
+    - target: 'tmp_.*'
+      drop: true  # allows DROP FUNCTION for these functions
+```
+
+Rules are evaluated in order; the first match wins. `target` is a regular expression matched against the function name, anchored with `^...$` (empty matches all). `manage.function` is scoped to the default schema: functions in other schemas match no rule and are left untouched (schema-qualified rules are not implemented yet). Functions matching no rule are left completely untouched: their definitions in the desired schema are ignored, and their existing definitions are excluded from the diff and `--export`.
+
+`drop` (default `false`) controls whether `DROP FUNCTION` is emitted for a managed function that is missing from the desired schema. As with `manage.privilege`, the rule's `drop` decides alone, independent of the global `enable_drop`: a function matched by a `drop: true` rule can be dropped even when `enable_drop` is `false`, while otherwise the drop is commented out as `-- Skipped: ...`.
+
+If `manage.function` is omitted, all functions are managed as before. An empty `manage.function:` section manages all functions but disables drop for all of them by default.
+
+### Managing Privileges
+
+`manage.privilege` declares which grantees' (roles') privileges psqldef manages, replacing the deprecated `managed_roles` list, and controls REVOKE per rule:
+
+```yaml
+manage:
+  privilege:
+    - target: 'readonly_.*'
+    - target: 'app_.*'
+      drop: true  # allows REVOKE for these roles
+```
+
+Rules are evaluated in order; the first match wins. `target` is a regular expression matched against the grantee name, anchored with `^...$` (empty matches all). Grantees matching no rule are left completely untouched: their GRANTs in the desired schema are ignored, and their existing privileges are excluded from the diff and `--export`.
+
+`drop` (default `false`) controls whether REVOKE statements are emitted for that grantee — for privileges that drifted or were removed from the desired schema, and for `REVOKE GRANT OPTION FOR` downgrades. Unlike the legacy behavior where REVOKE was tied to the global `enable_drop`, the rule's `drop` decides alone: a role with `drop: true` converges even when `enable_drop` is `false` (destructive object drops stay blocked), and a role with `drop: false` only ever gains privileges, with skipped revokes shown as `-- Skipped: ...`.
+
+When `manage.privilege` is set, the deprecated `managed_roles` option is ignored (a warning is logged if both are present). An empty `manage.privilege:` section manages all grantees with REVOKE disabled by default.
+
+Ownership is configured separately with `manage.owner`; see [Managing Owners](#managing-owners). Until psqldef v4, `manage.privilege` or `managed_roles` without `manage.owner` also manages the owners of all roles, and a deprecation warning is logged.
+
+### Managing Owners
+
+`manage.owner` declares which roles' ownership psqldef manages, for tables, partition parents and children, views, and materialized views:
+
+```yaml
+manage:
+  owner: [app_owner, app_migrator]
+```
+
+`manage.owner` takes one of:
+
+- a list of role names: manage the ownership of objects owned by these roles
+- `true`: manage the ownership of objects owned by any role
+- `false`: do not manage ownership
+
+Role names match exactly as written, like `managed_roles`; they are neither regular expressions nor case-folded. An empty value (`owner:` or `owner: []`) is an error, because an empty section means "everything" for the other `manage:` keys.
+
+An `ALTER TABLE`, `ALTER VIEW`, or `ALTER MATERIALIZED VIEW ... OWNER TO` declaration in the desired schema changes the owner only when both the current owner and the declared owner are managed roles. psqldef never takes an object away from an unmanaged role, and never gives one to an unmanaged role; a declaration outside the list is ignored with a warning. For a new object, the declared owner is applied when it is a managed role. Omitting the declaration preserves the current owner, including when a view must be recreated.
+
+`--export` emits `OWNER TO` only for objects owned by a managed role. With `owner: false`, the export has no `OWNER TO` statements, and the desired schema's `OWNER TO` statements are ignored.
+
+`manage.owner` is independent of `manage.privilege`: you can manage GRANTs without managing owners, and the other way round.
+
+If `manage.owner` is omitted, ownership follows privilege management until psqldef v4: with `manage.privilege` or `managed_roles` set, the owners of all roles are managed (as with `owner: true`), and psqldef logs a warning asking you to set `manage.owner` explicitly. From v4, an omitted `manage.owner` means `false`.
 
 ## Identifier Quoting
 

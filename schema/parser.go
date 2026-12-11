@@ -3,7 +3,9 @@
 package schema
 
 import (
+	"cmp"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strconv"
@@ -133,9 +135,22 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				exclusion: parseExclusion(stmt.Exclusion),
 			}, nil
 		} else if stmt.Action == parser.CreatePolicy {
-			scope := util.TransformSlice(stmt.Policy.To, func(to Ident) string {
+			roles := util.TransformSlice(stmt.Policy.To, func(to Ident) string {
 				return to.Name
 			})
+			// Complement PostgreSQL defaults for omitted clauses so that
+			// the policy compares equal to the one exported from the database
+			permissive := string(stmt.Policy.Permissive)
+			if permissive == "" {
+				permissive = "PERMISSIVE"
+			}
+			scope := string(stmt.Policy.Scope)
+			if scope == "" {
+				scope = "ALL"
+			}
+			if len(roles) == 0 {
+				roles = []string{"PUBLIC"}
+			}
 			var using, withCheck parser.Expr
 			if stmt.Policy.Using != nil {
 				using = stmt.Policy.Using.Expr
@@ -148,12 +163,27 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
 				policy: Policy{
 					name:       stmt.Policy.Name,
-					permissive: string(stmt.Policy.Permissive),
-					scope:      string(stmt.Policy.Scope),
-					roles:      scope,
+					permissive: permissive,
+					scope:      scope,
+					roles:      roles,
 					using:      using,
 					withCheck:  withCheck,
 				},
+			}, nil
+		} else if stmt.Action == parser.SetTableOwner {
+			return &SetTableOwner{
+				ifExists:  stmt.IfExists,
+				statement: ddl,
+				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+				owner:     foldUnquotedRole(stmt.OwnerRole),
+			}, nil
+		} else if stmt.Action == parser.EnableRowLevelSecurity || stmt.Action == parser.DisableRowLevelSecurity ||
+			stmt.Action == parser.ForceRowLevelSecurity || stmt.Action == parser.NoForceRowLevelSecurity {
+			return &SetRowLevelSecurity{
+				statement: ddl,
+				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+				force:     stmt.Action == parser.ForceRowLevelSecurity || stmt.Action == parser.NoForceRowLevelSecurity,
+				value:     stmt.Action == parser.EnableRowLevelSecurity || stmt.Action == parser.ForceRowLevelSecurity,
 			}, nil
 		} else if stmt.Action == parser.CreateView {
 			columns := []string{}
@@ -183,24 +213,68 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				}
 			})
 
-			var whenCondition string
-			if stmt.Trigger.When != nil {
-				whenCondition = parser.String(stmt.Trigger.When)
+			// PostgreSQL defaults an omitted FOR EACH clause to STATEMENT while sqldef creates
+			// a row-level trigger. v4 rejects the omission instead of picking either default
+			// (see v4-migration.md).
+			if mode == GeneratorModePostgres && stmt.Trigger.ForEach == "" {
+				slog.Warn(
+					"CREATE TRIGGER without a FOR EACH clause is created as FOR EACH ROW, "+
+						"but PostgreSQL defaults it to FOR EACH STATEMENT. "+
+						"sqldef v4 will reject the omission. "+
+						"Write FOR EACH ROW explicitly to keep the current behavior.",
+					"trigger", parser.String(stmt.Trigger.Name),
+				)
+			}
+
+			var triggerConstraintOptions *ConstraintOptions
+			if stmt.Trigger.ConstraintOptions != nil {
+				triggerConstraintOptions = &ConstraintOptions{
+					deferrable:        stmt.Trigger.ConstraintOptions.Deferrable,
+					initiallyDeferred: stmt.Trigger.ConstraintOptions.InitiallyDeferred,
+				}
 			}
 
 			return &Trigger{
-				statement:     ddl,
-				name:          normalizeColNameToQualifiedName(mode, stmt.Trigger.Name, defaultSchema),
-				tableName:     normalizeQualifiedName(mode, stmt.Trigger.TableName, defaultSchema),
-				time:          stmt.Trigger.Time,
-				event:         events,
-				whenCondition: whenCondition,
-				body:          body,
+				statement:         ddl,
+				name:              normalizeColNameToQualifiedName(mode, stmt.Trigger.Name, defaultSchema),
+				tableName:         normalizeQualifiedName(mode, stmt.Trigger.TableName, defaultSchema),
+				time:              stmt.Trigger.Time,
+				event:             events,
+				oldTable:          stmt.Trigger.TransitionTables.Old,
+				newTable:          stmt.Trigger.TransitionTables.New,
+				forEach:           stmt.Trigger.ForEach,
+				when:              stmt.Trigger.When,
+				constraint:        stmt.Trigger.Constraint,
+				constraintOptions: triggerConstraintOptions,
+				body:              body,
+			}, nil
+		} else if stmt.Action == parser.CreateEvent {
+			body := util.TransformSlice(stmt.Event.Body, func(s parser.Statement) string {
+				return parser.String(s)
+			})
+			return &Event{
+				statement:    ddl,
+				name:         normalizeColNameToQualifiedName(mode, stmt.Event.Name, defaultSchema),
+				definer:      stmt.Event.Definer,
+				schedule:     stmt.Event.Schedule,
+				onCompletion: stmt.Event.OnCompletion,
+				status:       stmt.Event.Status,
+				comment:      stmt.Event.Comment,
+				body:         body,
 			}, nil
 		} else if stmt.Action == parser.CreateFunction {
+			var args []FunctionArg
+			for _, arg := range stmt.Function.Args {
+				args = append(args, FunctionArg{
+					mode: arg.Mode,
+					name: arg.Name,
+					typ:  arg.Type,
+				})
+			}
 			return &Function{
 				statement:  ddl,
 				name:       normalizeQualifiedObjectName(mode, stmt.Function.Name, defaultSchema),
+				args:       args,
 				returnType: stmt.Function.ReturnType,
 				body:       stmt.Function.Body,
 				language:   stmt.Function.Language,
@@ -210,9 +284,10 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 		} else if stmt.Action == parser.CreateType {
 			enumValues := parseEnumValuesWithRename(ddl, stmt.Type.Type.EnumValues, mode)
 			return &Type{
-				name:       normalizeQualifiedObjectName(mode, stmt.Type.Name, defaultSchema),
-				statement:  ddl,
-				enumValues: enumValues,
+				name:        normalizeQualifiedObjectName(mode, stmt.Type.Name, defaultSchema),
+				statement:   ddl,
+				enumValues:  enumValues,
+				renamedFrom: extractRenameFrom(extractTypeComment(ddl, mode)),
 			}, nil
 		} else if stmt.Action == parser.CreateDomain {
 			var constraints []DomainConstraint
@@ -229,7 +304,10 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				dataType:     parser.String(&stmt.Domain.DataType),
 				defaultValue: parseDefaultDefinition(stmt.Domain.Default),
 				notNull:      stmt.Domain.NotNull,
-				collation:    stmt.Domain.Collation,
+				baseType:     stmt.Domain.DataType.Type,
+				baseTimezone: bool(stmt.Domain.DataType.Timezone),
+				baseArray:    bool(stmt.Domain.DataType.Array),
+				collation:    cmp.Or(stmt.Domain.Collation, stmt.Domain.DataType.Collate),
 				constraints:  constraints,
 			}, nil
 		} else if stmt.Action == parser.CommentOn {
@@ -249,20 +327,16 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				schema:    *stmt.Schema,
 			}, nil
 		} else if stmt.Action == parser.GrantPrivilege {
-			if stmt.Grant.WithGrantOption {
-				return nil, fmt.Errorf("WITH GRANT OPTION is not supported yet")
-			}
-
 			grantees := stmt.Grant.Grantees
 
 			if len(grantees) > 0 {
-				// Normalize privilege names to uppercase for consistency
-				normalizedPrivileges := util.TransformSlice(stmt.Grant.Privileges, strings.ToUpper)
 				return &GrantPrivilege{
-					statement:  ddl,
-					tableName:  normalizeQualifiedName(mode, stmt.Table, defaultSchema),
-					grantees:   grantees,
-					privileges: normalizedPrivileges,
+					statement:       ddl,
+					tableName:       normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+					grantees:        grantees,
+					privileges:      stmt.Grant.Privileges,
+					withGrantOption: stmt.Grant.WithGrantOption,
+					objectType:      normalizeGrantObjectType(stmt.Grant.ObjectType),
 				}, nil
 			}
 			return nil, fmt.Errorf("no grantees specified in GRANT statement")
@@ -275,14 +349,13 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 
 			// For now, return the first grantee as a single statement
 			if len(grantees) > 0 {
-				// Normalize privilege names to uppercase for consistency
-				normalizedPrivileges := util.TransformSlice(stmt.Grant.Privileges, strings.ToUpper)
 				return &RevokePrivilege{
 					statement:     ddl,
 					tableName:     normalizeQualifiedName(mode, stmt.Table, defaultSchema),
 					grantees:      grantees,
-					privileges:    normalizedPrivileges,
+					privileges:    stmt.Grant.Privileges,
 					cascadeOption: stmt.Grant.CascadeOption,
+					objectType:    normalizeGrantObjectType(stmt.Grant.ObjectType),
 				}, nil
 			}
 			return nil, fmt.Errorf("no grantees specified in REVOKE statement")
@@ -387,6 +460,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			position:                   i,
 			typeName:                   typeName,
 			typeIdent:                  typeIdent,
+			typeModifier:               parsedCol.Type.TypeModifier,
 			unsigned:                   castBool(parsedCol.Type.Unsigned),
 			notNull:                    castBoolPtr(parsedCol.Type.NotNull),
 			autoIncrement:              castBool(parsedCol.Type.Autoincrement),
@@ -523,6 +597,8 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 					columnExpr:      columnExpr,
 					length:          length,
 					direction:       column.Direction,
+					nullsOrdering:   column.NullsOrdering,
+					collation:       column.Collation,
 					operatorClass:   column.OperatorClass,
 					withoutOverlaps: column.WithoutOverlaps,
 				},
@@ -554,21 +630,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 		nameIdent := indexDef.Info.Name
 		if nameIdent.IsEmpty() {
-			// Auto-generate index/constraint name based on database conventions
-			tableName := stmt.Table.Name.Name
-			if tableName == "" {
-				tableName = stmt.NewName.Name.Name
-			}
-			columnName := indexColumns[0].ColumnName()
-
-			if mode == GeneratorModePostgres && indexDef.Info.Unique && len(indexColumns) == 1 {
-				nameIdent = buildPostgresConstraintNameIdent(tableName, columnName, "key")
-			} else {
-				// For MySQL or multi-column constraints, use just the column name
-				// Auto-generated names are unquoted
-				nameIdent.Name = columnName
-				nameIdent.Quoted = false
-			}
+			nameIdent = autoIndexName(indexColumns, indexDef.Info.Primary, mode)
 		}
 
 		var constraintOptions *ConstraintOptions
@@ -590,15 +652,17 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		}
 
 		index := Index{
-			name:      nameIdent,
-			indexType: indexDef.Info.Type,
-			columns:   indexColumns,
-			primary:   indexDef.Info.Primary,
-			unique:    indexDef.Info.Unique,
-			vector:    indexDef.Info.Vector,
-			clustered: bool(indexDef.Info.Clustered),
-			options:   indexOptions,
-			partition: indexPartition,
+			name:             nameIdent,
+			indexType:        indexDef.Info.Type,
+			columns:          indexColumns,
+			primary:          indexDef.Info.Primary,
+			unique:           indexDef.Info.Unique,
+			vector:           indexDef.Info.Vector,
+			clustered:        bool(indexDef.Info.Clustered),
+			nullsNotDistinct: indexDef.NullsNotDistinct,
+			included:         indexDef.Included,
+			options:          indexOptions,
+			partition:        indexPartition,
 
 			// Mark as constraint based on database-specific logic
 			constraint:        isConstraint,
@@ -693,6 +757,19 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	}, nil
 }
 
+// autoIndexName names an index or constraint declared without one after its first column, as
+// MySQL does. PostgreSQL chooses the name from the state of its catalog, so a PostgreSQL index
+// stays unnamed and is matched by definition instead.
+func autoIndexName(indexColumns []IndexColumn, primary bool, mode GeneratorMode) Ident {
+	if mode == GeneratorModePostgres {
+		return Ident{}
+	}
+	if primary {
+		return parser.NewIdent("PRIMARY", false)
+	}
+	return parser.NewIdent(indexColumns[0].ColumnName(), false)
+}
+
 func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, error) {
 	if stmt.IndexSpec == nil {
 		return Index{}, fmt.Errorf("stmt.IndexSpec was null on parseIndex: %#v", stmt)
@@ -718,6 +795,8 @@ func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, err
 				columnExpr:      columnExpr,
 				length:          length,
 				direction:       column.Direction,
+				nullsOrdering:   column.NullsOrdering,
+				collation:       column.Collation,
 				operatorClass:   column.OperatorClass,
 				withoutOverlaps: column.WithoutOverlaps,
 			},
@@ -732,10 +811,6 @@ func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, err
 			where = parenExpr.Expr
 		}
 	}
-
-	includedColumns := util.TransformSlice(stmt.IndexSpec.Included, func(includedColumn Ident) string {
-		return includedColumn.Name
-	})
 
 	indexOptions := util.TransformSlice(stmt.IndexSpec.Options, func(option *parser.IndexOption) IndexOption {
 		return IndexOption{
@@ -760,18 +835,7 @@ func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, err
 
 	nameIdent := stmt.IndexSpec.Name
 	if nameIdent.IsEmpty() {
-		nameIdent.Name = stmt.Table.Name.Name
-		for _, indexColumn := range indexColumns {
-			nameIdent.Name += fmt.Sprintf("_%s", indexColumn.ColumnName())
-		}
-		// Use PostgreSQL naming convention for UNIQUE constraints
-		if mode == GeneratorModePostgres && stmt.IndexSpec.Unique && len(indexColumns) == 1 {
-			nameIdent.Name += "_key"
-		} else {
-			nameIdent.Name += "_idx"
-		}
-		// Auto-generated names are unquoted
-		nameIdent.Quoted = false
+		nameIdent = autoIndexName(indexColumns, stmt.IndexSpec.Primary, mode)
 	}
 
 	// Extract index comments and look for @renamed annotation
@@ -785,16 +849,17 @@ func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, err
 		name:              nameIdent,
 		indexType:         stmt.IndexSpec.Type.Name,
 		columns:           indexColumns,
-		primary:           false, // not supported in parser yet
+		primary:           stmt.IndexSpec.Primary,
 		unique:            stmt.IndexSpec.Unique,
 		vector:            stmt.IndexSpec.Vector,
 		constraint:        stmt.IndexSpec.Constraint,
 		async:             stmt.IndexSpec.Async,
 		concurrently:      stmt.IndexSpec.Concurrently,
+		nullsNotDistinct:  stmt.IndexSpec.NullsNotDistinct,
 		constraintOptions: constraintOptions,
 		clustered:         stmt.IndexSpec.Clustered,
 		where:             where,
-		included:          includedColumns,
+		included:          stmt.IndexSpec.Included,
 		options:           indexOptions,
 		partition:         indexPartition,
 		renamedFrom:       renameFrom,
@@ -962,6 +1027,7 @@ func parseGenerated(genc *parser.GeneratedColumn) *Generated {
 	}
 	return &Generated{
 		expr:          parser.String(genc.Expr),
+		exprAST:       genc.Expr,
 		generatedType: typ,
 	}
 }
@@ -970,7 +1036,7 @@ func parseExclusion(exclusion *parser.ExclusionDefinition) Exclusion {
 	var exs []ExclusionPair
 	for _, exclusion := range exclusion.Exclusions {
 		exs = append(exs, ExclusionPair{
-			expression: parser.String(exclusion.Expression),
+			expression: exclusion.Expression,
 			operator:   exclusion.Operator,
 		})
 	}
@@ -1230,6 +1296,81 @@ func extractEnumValueComments(rawDDL string, mode GeneratorMode) map[string]stri
 	}
 
 	return comments
+}
+
+// Scanner states of extractTypeComment, in the order a CREATE TYPE statement walks through them.
+const (
+	typeCommentStateInit     = iota // before CREATE
+	typeCommentStateCreate          // CREATE seen
+	typeCommentStateName            // CREATE TYPE seen, scanning the (optionally qualified) type name
+	typeCommentStateAfterAs         // AS seen, waiting for the parenthesis that opens the enum body
+	typeCommentStateEnumBody        // inside the enum body
+)
+
+// extractTypeComment extracts the type-level inline comment from a CREATE TYPE ... AS ENUM
+// statement, i.e. the one carrying a @renamed annotation for the type itself.
+//
+// A comment belongs to the type only when the token right before it is the last token of the
+// type name or the parenthesis that opens the enum body:
+//
+//	CREATE TYPE t /* c */ AS ENUM ('a')
+//	CREATE TYPE t AS ENUM ( /* c */ 'a')
+//
+// Everywhere else the comment is ignored: before TYPE or the name it would read as annotating
+// the keyword rather than the new name, and once the first value is scanned the comment belongs
+// to that value (extractEnumValueComments owns it). The rule is expressed purely in terms of the
+// preceding token because none of the sibling extractors look at line positions, so reformatting
+// a statement must not change what an annotation means.
+func extractTypeComment(rawDDL string, mode GeneratorMode) string {
+	tokenizer := parser.NewTokenizer(rawDDL, generatorModeToParserMode(mode))
+	tokenizer.AllowComments = true
+
+	state := typeCommentStateInit
+	prevTok := 0
+
+	for {
+		tok, val := tokenizer.Scan()
+		if tok == 0 {
+			break // EOF
+		}
+
+		// Comments neither advance the state nor become prevTok, so a comment in an ignored
+		// position does not hide a later annotation in an accepted one.
+		if tok == parser.COMMENT {
+			// In the name state prevTok is the last token of the name, except right after
+			// TYPE (no name yet) and right after the dot of a qualified name. The name is
+			// matched positionally rather than by parser.ID because a type name may be a
+			// keyword (e.g. CREATE TYPE status AS ENUM (...) scans as parser.STATUS).
+			nameAdjacent := state == typeCommentStateName && prevTok != parser.TYPE && prevTok != '.'
+			enumOpenAdjacent := state == typeCommentStateEnumBody && prevTok == '('
+			if nameAdjacent || enumOpenAdjacent {
+				return strings.TrimSpace(string(val))
+			}
+			continue
+		}
+
+		switch state {
+		case typeCommentStateInit:
+			if tok == parser.CREATE {
+				state = typeCommentStateCreate
+			}
+		case typeCommentStateCreate:
+			if tok == parser.TYPE {
+				state = typeCommentStateName
+			}
+		case typeCommentStateName:
+			if tok == parser.AS {
+				state = typeCommentStateAfterAs
+			}
+		case typeCommentStateAfterAs:
+			if tok == '(' {
+				state = typeCommentStateEnumBody
+			}
+		}
+		prevTok = tok
+	}
+
+	return ""
 }
 
 // generatorModeToParserMode converts GeneratorMode to ParserMode
@@ -1598,4 +1739,22 @@ func extractIndexComments(rawDDL string, mode GeneratorMode) map[string]string {
 	}
 
 	return comments
+}
+
+// normalizeGrantObjectType maps the parser's Grant.ObjectType to the canonical
+// value used in schema comparison ("" means TABLE for backward compatibility).
+func normalizeGrantObjectType(objectType string) string {
+	if objectType == "" {
+		return "TABLE"
+	}
+	return objectType
+}
+
+// foldUnquotedRole returns the role name as PostgreSQL stores it, so that a declared owner
+// compares equal to the pg_get_userbyid name --export reports.
+func foldUnquotedRole(role parser.Ident) string {
+	if role.Quoted {
+		return role.Name
+	}
+	return strings.ToLower(role.Name)
 }
